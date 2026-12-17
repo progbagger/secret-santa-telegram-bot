@@ -1,0 +1,9 @@
+{
+  "generatorName": "python",
+  "library": "asyncio",
+  "additionalProperties": {
+    "packageName": "secret_santa_telegram_bot.repositories.backend_sdk",
+    "generateSourceCodeOnly": true,
+    "hideGenerationTimestamp": true
+  }
+}
