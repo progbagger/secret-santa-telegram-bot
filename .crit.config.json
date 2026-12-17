@@ -1,0 +1,6 @@
+{
+  "auto_viewed_patterns": [
+    "openapi/secret-santa-backend.json",
+    "src/secret_santa_telegram_bot/repositories/backend_sdk/"
+  ]
+}

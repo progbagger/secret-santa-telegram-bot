@@ -4,7 +4,14 @@ version = "0.1.0"
 description = "Telegram client for running Secret Santa games."
 readme = "README.md"
 requires-python = ">=3.14"
-dependencies = []
+dependencies = [
+    "aiohttp>=3.14.1",
+    "aiohttp-retry>=2.8.3",
+    "multidict>=6",
+    "pydantic>=2.11",
+    "python-dateutil>=2.8.2",
+    "typing-extensions>=4.7.1",
+]
 
 [build-system]
 requires = ["uv_build>=0.11.21,<0.13"]
@@ -21,9 +28,17 @@ dev = [
 
 [tool.ruff]
 line-length = 120
+extend-exclude = ["src/secret_santa_telegram_bot/repositories/backend_sdk"]
 
 [tool.ruff.lint]
 select = ["E", "F", "B", "I", "UP", "SIM"]
+
+[tool.mypy]
+exclude = ["^src/secret_santa_telegram_bot/repositories/backend_sdk/"]
+
+[[tool.mypy.overrides]]
+module = "secret_santa_telegram_bot.repositories.backend_sdk.*"
+follow_imports = "silent"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

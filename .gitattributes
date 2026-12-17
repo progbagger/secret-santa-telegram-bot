@@ -1,0 +1,2 @@
+openapi/secret-santa-backend.json linguist-generated=true
+src/secret_santa_telegram_bot/repositories/backend_sdk/** linguist-generated=true -whitespace
