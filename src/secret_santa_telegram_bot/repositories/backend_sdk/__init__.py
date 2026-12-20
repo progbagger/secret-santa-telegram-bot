@@ -44,6 +44,7 @@ __all__ = [
     "InvitationResponse",
     "InvitationState",
     "LocationInner",
+    "ParticipationCardResponse",
     "UndrawnGameState",
     "UserProfileUpdateRequest",
     "UserRegistrationRequest",
@@ -82,6 +83,7 @@ from secret_santa_telegram_bot.repositories.backend_sdk.models.invitation_create
 from secret_santa_telegram_bot.repositories.backend_sdk.models.invitation_response import InvitationResponse as InvitationResponse
 from secret_santa_telegram_bot.repositories.backend_sdk.models.invitation_state import InvitationState as InvitationState
 from secret_santa_telegram_bot.repositories.backend_sdk.models.location_inner import LocationInner as LocationInner
+from secret_santa_telegram_bot.repositories.backend_sdk.models.participation_card_response import ParticipationCardResponse as ParticipationCardResponse
 from secret_santa_telegram_bot.repositories.backend_sdk.models.undrawn_game_state import UndrawnGameState as UndrawnGameState
 from secret_santa_telegram_bot.repositories.backend_sdk.models.user_profile_update_request import UserProfileUpdateRequest as UserProfileUpdateRequest
 from secret_santa_telegram_bot.repositories.backend_sdk.models.user_registration_request import UserRegistrationRequest as UserRegistrationRequest
