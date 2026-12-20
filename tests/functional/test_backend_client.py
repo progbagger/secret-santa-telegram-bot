@@ -2,7 +2,7 @@ import asyncio
 import base64
 import json
 import sys
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from pathlib import Path
 
 import pytest
@@ -22,6 +22,7 @@ class BackendFakes:
         self.api_calls: list[tuple[str, str, str | None, dict[str, str]]] = []
         self.issuer_reply: Callable[[web.Request], Awaitable[web.Response]] = self.issue_token
         self.api_reply: Callable[[str | None, str], Awaitable[web.Response]] = self.register_user
+        self.api_response: web.Response | None = None
         self.issuer_url = ""
         self.api_url = ""
 
@@ -39,8 +40,10 @@ class BackendFakes:
 
     async def api(self, request: web.Request) -> web.Response:
         authorization = request.headers.get("Authorization")
-        body = await request.json()
+        body = await request.json() if request.can_read_body else {}
         self.api_calls.append((request.method, request.path, authorization, body))
+        if self.api_response is not None:
+            return self.api_response
         return await self.api_reply(authorization, body["login"])
 
     @staticmethod
@@ -57,12 +60,19 @@ class BackendFakes:
         )
 
     async def probe(self, *waves: tuple[float, list[str]], timeout: float = 3.0) -> list[list[dict[str, object]]]:
+        scenario = {"waves": [{"at": moment, "logins": logins} for moment, logins in waves]}
+        return json.loads(await self._run_probe(scenario, timeout=timeout))
+
+    async def probe_participations(self, user_id: int) -> list[dict[str, str]] | dict[str, int | str]:
+        return json.loads(await self._run_probe({"participations_user_id": user_id}))
+
+    async def _run_probe(self, scenario: Mapping[str, object], *, timeout: float = 3.0) -> bytes:
         options = {
             "issuer": self.issuer_url,
             "backend": self.api_url,
             "secret": SECRET,
             "timeout": timeout,
-            "waves": [{"at": moment, "logins": logins} for moment, logins in waves],
+            **scenario,
         }
         async with run_process([sys.executable, str(PROBE)]) as process:
             output, _ = await asyncio.wait_for(process.communicate(json.dumps(options).encode()), timeout=12)
@@ -70,7 +80,7 @@ class BackendFakes:
         assert SECRET.encode() not in output
         assert b"token-1" not in output
         assert ERROR_MARKER.encode() not in output
-        return json.loads(output)
+        return output
 
 
 @pytest.fixture
@@ -100,6 +110,54 @@ async def test_registers_through_generated_sdk_and_reuses_the_service_token(serv
     assert_that(
         services.api_calls,
         equal_to([("POST", "/api/v1/users", "Bearer token-1", {"login": login}) for login in logins]),
+    )
+
+
+@pytest.mark.parametrize(
+    "cards",
+    [
+        [
+            {
+                "game_id": "00000000-0000-4000-8000-000000000002",
+                "game_name": "Новая игра",
+                "state": "registration_open",
+            },
+            {"game_id": "00000000-0000-4000-8000-000000000001", "game_name": "Прошлая игра", "state": "drawn"},
+        ],
+        [],
+    ],
+    ids=["with-participations", "without-participations"],
+)
+async def test_lists_game_cards_through_generated_sdk(services: BackendFakes, cards: list[dict[str, str]]) -> None:
+    # arrange
+    backend_user_id = 71
+    services.api_response = web.json_response(cards)
+
+    # act
+    result = await services.probe_participations(backend_user_id)
+
+    # assert
+    assert result == cards
+    assert_that(services.issuer_calls, contains_exactly(expected_issuer_call()))
+    assert_that(
+        services.api_calls,
+        contains_exactly(("GET", f"/api/v1/users/{backend_user_id}/participations", "Bearer token-1", {})),
+    )
+
+
+async def test_reports_not_found_when_listing_games_for_an_unknown_user(services: BackendFakes) -> None:
+    # arrange
+    backend_user_id = 72
+    services.api_response = web.json_response({"detail": "User not found"}, status=404)
+
+    # act
+    result = await services.probe_participations(backend_user_id)
+
+    # assert
+    assert result == {"error": "API бэкенда вернул HTTP 404", "status": 404}
+    assert_that(
+        services.api_calls,
+        contains_exactly(("GET", f"/api/v1/users/{backend_user_id}/participations", "Bearer token-1", {})),
     )
 
 
