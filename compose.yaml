@@ -1,0 +1,36 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-secret_santa_telegram_bot}
+      POSTGRES_USER: ${POSTGRES_USER:-secret_santa_bot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Задайте POSTGRES_PASSWORD в .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    cpus: 0.5
+    mem_limit: 256m
+
+  migrate:
+    image: ghcr.io/astral-sh/uv:0.11.21-python3.14-trixie-slim
+    profiles: ["tools"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: ${POSTGRES_DB:-secret_santa_telegram_bot}
+      POSTGRES_USER: ${POSTGRES_USER:-secret_santa_bot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Задайте POSTGRES_PASSWORD в .env}
+      UV_PROJECT_ENVIRONMENT: /tmp/bot-venv
+    working_dir: /app
+    volumes:
+      - .:/app:ro
+    command: ["uv", "run", "--locked", "--no-dev", "alembic", "upgrade", "head"]
+
+volumes:
+  postgres-data:
