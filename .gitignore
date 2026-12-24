@@ -29,6 +29,7 @@ htmlcov/
 # Local configuration and secrets
 .env
 .env.*
+.production/
 !.env.example
 !.env.sample
 !.env.template
