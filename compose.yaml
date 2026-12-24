@@ -1,5 +1,5 @@
 x-bot-image: &bot-image
-  image: ${COMPOSE_PROJECT_NAME}-bot:local
+  image: ${BOT_IMAGE:-${COMPOSE_PROJECT_NAME}-bot:local}
   build: .
 
 x-postgres-environment: &postgres-environment
@@ -23,6 +23,8 @@ services:
 
   migrate:
     <<: *bot-image
+    healthcheck:
+      disable: true
     depends_on:
       postgres:
         condition: service_healthy

@@ -1,0 +1,16 @@
+name: Проверки и релиз
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    uses: ./.github/workflows/verify.yml
+    with:
+      source_sha: ${{ github.event.pull_request.head.sha || github.sha }}
+      save_image: ${{ github.event_name == 'push' }}
