@@ -79,12 +79,14 @@ async def test_saves_same_link_again_without_losing_confirmed_chat(private_chat_
     assert await telegram_users.get_by_telegram_user_id(LINK.telegram_user_id) == LINK
 
 
-async def test_saves_same_new_link_concurrently() -> None:
+@pytest.mark.parametrize("private_chat_id", [LINK.private_chat_id, None], ids=["known-chat", "omitted-chat"])
+async def test_saves_same_new_link_concurrently(private_chat_id: int | None) -> None:
     # arrange
     link = LINK
+    repeated = replace(link, private_chat_id=private_chat_id)
 
     # act
-    await asyncio.gather(*(telegram_users.save(link) for _ in range(8)))
+    await asyncio.gather(*(telegram_users.save(repeated) for _ in range(7)), telegram_users.save(link))
 
     # assert
     assert await telegram_users.get_by_telegram_user_id(link.telegram_user_id) == link

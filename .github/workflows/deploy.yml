@@ -1,0 +1,107 @@
+name: Деплой в production
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Операция с релизом
+        type: choice
+        options: [trial, confirm, rollback]
+        required: true
+      source_sha:
+        description: "trial: полный SHA проверенного коммита"
+        type: string
+      pull_request:
+        description: "trial: номер открытого PR; пусто для релиза из main"
+        type: string
+      trial_id:
+        description: "confirm/rollback: ID пробного запуска из его отчёта"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production
+  cancel-in-progress: false
+
+jobs:
+  authorize:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      release_run: ${{ steps.select.outputs.release_run }}
+      image_artifact: ${{ steps.select.outputs.image_artifact }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Проверить входные данные, CI и аппрув
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPERATION: ${{ inputs.operation }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          PR_NUMBER: ${{ inputs.pull_request }}
+          TRIAL_ID: ${{ inputs.trial_id }}
+        run: bash scripts/select-release.sh
+
+  verify:
+    if: inputs.operation == 'trial' && inputs.pull_request != ''
+    needs: authorize
+    uses: ./.github/workflows/verify.yml
+    with:
+      source_sha: ${{ inputs.source_sha }}
+      save_image: true
+
+  production:
+    if: >-
+      !cancelled() && needs.authorize.result == 'success' &&
+      ((inputs.operation == 'trial' && inputs.pull_request != '' && needs.verify.result == 'success') ||
+      ((inputs.operation != 'trial' || inputs.pull_request == '') && needs.verify.result == 'skipped'))
+    needs: [authorize, verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: production
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: inputs.operation == 'trial'
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.authorize.outputs.release_run || github.run_id }}
+          name: ${{ needs.authorize.outputs.image_artifact || needs.verify.outputs.image_artifact }}
+          path: ${{ runner.temp }}/release
+      - name: Повторно проверить аппрув после ожидания production
+        if: inputs.operation == 'trial' && inputs.pull_request != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPERATION: ${{ inputs.operation }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          PR_NUMBER: ${{ inputs.pull_request }}
+          TRIAL_ID: ${{ inputs.trial_id }}
+        run: bash scripts/select-release.sh
+      - name: Выполнить операцию на production
+        env:
+          OPERATION: ${{ inputs.operation }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          TRIAL_ID: ${{ inputs.trial_id }}
+          SSH_HOST: ${{ vars.PRODUCTION_HOST }}
+          SSH_PORT: ${{ vars.PRODUCTION_SSH_PORT }}
+          SSH_USER: ${{ vars.PRODUCTION_SSH_USER }}
+          DEPLOY_DIRECTORY: ${{ vars.PRODUCTION_DIRECTORY }}
+          COMPOSE_PROJECT: ${{ vars.PRODUCTION_COMPOSE_PROJECT }}
+          SSH_KEY: ${{ secrets.PRODUCTION_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.PRODUCTION_SSH_KNOWN_HOSTS }}
+        run: bash scripts/send-release.sh

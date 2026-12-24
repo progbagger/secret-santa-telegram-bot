@@ -58,6 +58,88 @@ uv run --locked --env-file .env secret-santa-telegram-bot
 uv run --locked pytest tests/functional/test_start.py tests/functional/test_telegram_user_repository.py
 ```
 
+## Деплой в production
+
+Workflow **«Проверки и релиз»** запускается на PR и при push в `main`: проверяет код, выполняет тесты с PostgreSQL и запускает собранный образ через Compose. После успешной проверки `main` в Actions остаётся артефакт `release-<номер попытки>` с `image.tar.gz` и `release.json`. В метаданных указаны SHA коммита, SHA-256 архива и Docker ID образа (`sha256:…`). Артефакты хранятся до 90 дней; в публичном репозитории их могут скачать пользователи GitHub с доступом на чтение. Образы собираются для Linux x86-64.
+
+### Настройка окружения
+
+1. В настройках репозитория создай Environment `production`. В **Deployment branches and tags** разреши только ветку `main`; в **Required reviewers** добавь операторов и включи **Prevent self-review**. Если доступен обход правил администраторами, отключи его.
+2. Задай переменные окружения GitHub:
+
+   | Переменная | Значение |
+   | --- | --- |
+   | `PRODUCTION_HOST` | SSH-адрес сервера |
+   | `PRODUCTION_SSH_PORT` | SSH-порт, по умолчанию `22` |
+   | `PRODUCTION_SSH_USER` | Пользователь с доступом к Docker и каталогу деплоя |
+   | `PRODUCTION_DIRECTORY` | Абсолютный путь к рабочему каталогу бота |
+   | `PRODUCTION_COMPOSE_PROJECT` | Постоянное имя Compose-проекта, которому принадлежит БД бота |
+
+   В секретах **этого Environment** задай приватный ключ `PRODUCTION_SSH_KEY` и `PRODUCTION_SSH_KNOWN_HOSTS` со строкой `known_hosts`, сверенной с ключом сервера по доверенному каналу. Для нестандартного порта имя в строке имеет вид `[адрес]:порт`.
+3. На сервере установи Docker с Compose, `python3.14` и `jq`. Размести в рабочем каталоге доверенный checkout из `main` с `compose.yaml` и скриптами, заполни `.env` по примеру выше адресами production-сервисов. Когда меняется код деплоя или политика миграций, обновляй этот checkout из `main` между пробными запусками. Actions передаёт на сервер готовый образ и вызывает установленный скрипт.
+
+### Первый управляемый релиз
+
+Скачай артефакт успешного CI для `main`, распакуй его и перенеси `release.json` и `image.tar.gz` на сервер. Из рабочего каталога укажи те же имя проекта и путь к артефакту:
+
+```bash
+project=secret-santa-bot
+release=/path/to/release
+export BOT_IMAGE="$(jq -er .image "$release/release.json")"
+printf '%s  %s\n' "$(jq -er .archive_sha256 "$release/release.json")" "$release/image.tar.gz" \
+  | sha256sum --check &&
+  docker image load --input "$release/image.tar.gz" &&
+  test "$(docker image inspect --format '{{.Id}}' "$BOT_IMAGE")" = "$BOT_IMAGE"
+```
+
+Продолжай после успешной проверки архива и совпадения ID с `release.json`. Для новой установки запусти Compose и передай работающий контейнер под управление:
+
+```bash
+docker compose --project-name "$project" up --no-build --wait
+python3.14 scripts/deploy.py --project "$project" adopt "$BOT_IMAGE"
+```
+
+Для уже работающего Compose-проекта используй его существующее имя и том. Если работающий контейнер уже использует загруженный образ и имеет статус `healthy`, достаточно `adopt`. Иначе сначала сделай дамп базы бота и сверь головную ревизию образа с `alembic_version`:
+
+```bash
+(
+  umask 077
+  mkdir -p .production/backups &&
+    docker compose --project-name "$project" exec -T postgres \
+      sh -ec 'exec pg_dump --format=custom -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
+      > ".production/backups/before-adopt-$(date -u +%Y%m%dT%H%M%SZ).dump"
+)
+docker compose --project-name "$project" exec -T postgres \
+  sh -ec 'exec psql -At -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT version_num FROM alembic_version"'
+docker compose --project-name "$project" run --rm --no-deps --pull never migrate alembic heads
+```
+
+Для этого перехода ревизии должны совпадать. Сохрани имя старого контейнера и его политику перезапуска, отключи его автоматический перезапуск (`docker update --restart no`) и останови его. После остановки запусти новый:
+
+```bash
+docker compose --project-name "$project" run --detach --no-deps --pull never \
+  --name "$project-bootstrap-bot" bot
+docker inspect --format '{{.State.Health.Status}}' "$project-bootstrap-bot"
+```
+
+Если новый контейнер не стал `healthy`, останови и удали его, запусти прежний и верни его политику перезапуска. Если новый готов, удали остановленный старый контейнер и выполни `adopt`. После `adopt` управляй контейнерами бота через Actions: обычный `docker compose up` может запустить ещё один poller. `.production/state.json` и `.production/backups/` должны оставаться на сервере между запусками.
+
+### Пробный запуск, подтверждение и откат
+
+1. В **Actions → Деплой в production → Run workflow** выбери ветку `main`, операцию `trial` и укажи полный `source_sha`. Для кандидата из PR укажи также `pull_request`: этот SHA должен быть текущим коммитом открытого PR в `main`, пройти CI и иметь действующий аппрув. Для релиза из `main` оставь `pull_request` пустым.
+2. После одобрения доступа к Environment workflow передаст нужный образ по SSH, если его ещё нет на сервере. Скрипт сохранит дамп и исходную ревизию, остановит старый контейнер, при необходимости применит миграции и дождётся успешного чтения обновлений Telegram и доступности таблицы в PostgreSQL. При ошибке будет предпринята попытка восстановления. В отчёте Actions видны ID пробного запуска, образы, ревизии и результат.
+3. Проверь работу бота. Для завершения запусти тот же workflow с `confirm` или `rollback` и укажи только `trial_id` из отчёта. `confirm` удаляет остановленный старый контейнер, а его образ оставляет на сервере. `rollback` возвращает работоспособную предыдущую версию и затем удаляет контейнер кандидата. Если текущий подтверждённый образ уже соответствует ID из артефакта `main`, повторный `trial` завершится без переключения.
+
+### Политика миграций и восстановление
+
+Переходы между разными ревизиями перечисляются в `scripts/migration-rollback.json` в доверенном checkout на сервере. Например, `{"0001:0002": "compatible"}` описывает переход `0001 → 0002`. При неизменившейся ревизии возвращается только код; переход к новой ревизии без записи в файле останавливается до миграции.
+
+- `compatible` — старая версия работает с новой схемой; при откате сохраняется новая ревизия.
+- `downgrade` — образ кандидата умеет вернуть прежнюю ревизию без потери записей, сделанных после обновления. Перед добавлением записи проверь это на PostgreSQL с данными, созданными после `upgrade`.
+- `manual` — для перехода есть отдельный проверенный план восстановления. Если схему уже обновили, автоматический откат остановит кандидата и сообщит, что требуется вмешательство. Например, откат `0001 → base` удаляет таблицу пользователей и не подходит для автоматического `downgrade`.
+
+После прерывания смотри ID и фазу в `.production/state.json`: для `starting` или `rolling_back` повтори `rollback`; для `confirming` повтори `confirm`. Если откат остановился на неизвестной или несовместимой ревизии, сначала выполни проверенный план восстановления с сохранением новых записей, затем повтори `rollback` с тем же ID. Дампы лежат в `.production/backups/` в формате `pg_dump --format=custom`; они не накатываются автоматически. Храни их с ограниченным доступом и следи за местом на диске. При очистке Docker сохраняй активный и предыдущий образы с локальными тегами `<проект>-release:<digest>`.
+
 ## Обновление SDK бэкенда
 
 Клиент в `src/secret_santa_telegram_bot/repositories/backend_sdk/` генерируется OpenAPI Generator с транспортом `aiohttp`. Версию исходного коммита бэкенда фиксирует `openapi/secret-santa-backend.revision`.

@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+from pathlib import Path
 
 from aiogram.exceptions import TelegramAPIError
 from aiogram.utils.token import TokenValidationError
@@ -17,7 +18,8 @@ def main() -> int:
     try:
         settings = Settings.from_environment(os.environ)
         database_url = database_url_from_environment(os.environ)
-        asyncio.run(run_polling(settings, database_url))
+        health_file = os.environ.get("POLLING_HEALTH_FILE")
+        asyncio.run(run_polling(settings, database_url, health_file=Path(health_file) if health_file else None))
     except ConfigurationError as error:
         logger.error("%s", error)
         return 2

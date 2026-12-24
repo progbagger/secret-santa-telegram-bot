@@ -1,12 +1,10 @@
 from dataclasses import dataclass
 
-from psycopg.errors import UniqueViolation
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.exc import IntegrityError
 
 from secret_santa_telegram_bot.repositories.postgres.connection import get_connection
-from secret_santa_telegram_bot.repositories.postgres.tables import backend_user_id_constraint, telegram_users
+from secret_santa_telegram_bot.repositories.postgres.tables import telegram_users
 
 
 class TelegramUserLinkConflictError(RuntimeError):
@@ -41,26 +39,34 @@ async def find_private_chat_id(backend_user_id: int) -> int | None:
 
 async def save(link: TelegramUserLink) -> None:
     columns = telegram_users.c
-    new_link = insert(telegram_users).values(
-        telegram_user_id=link.telegram_user_id,
-        backend_user_id=link.backend_user_id,
-        private_chat_id=link.private_chat_id,
+    insert_link = (
+        insert(telegram_users)
+        .values(
+            telegram_user_id=link.telegram_user_id,
+            backend_user_id=link.backend_user_id,
+            private_chat_id=link.private_chat_id,
+        )
+        .on_conflict_do_nothing()
+        .returning(columns.telegram_user_id)
     )
-    new_chat_id = new_link.excluded.private_chat_id
-    query = new_link.on_conflict_do_update(
-        index_elements=[columns.telegram_user_id],
-        set_={"private_chat_id": func.coalesce(columns.private_chat_id, new_chat_id)},
-        where=(columns.backend_user_id == new_link.excluded.backend_user_id)
-        & or_(columns.private_chat_id.is_(None), new_chat_id.is_(None), columns.private_chat_id == new_chat_id),
-    ).returning(columns.telegram_user_id)
 
-    try:
-        async with get_connection() as connection, connection.begin():
-            saved_id = (await connection.execute(query)).scalar_one_or_none()
-    except IntegrityError as error:
-        if isinstance(error.orig, UniqueViolation) and error.orig.diag.constraint_name == backend_user_id_constraint:
-            raise TelegramUserLinkConflictError from None
-        raise
+    async with get_connection() as connection, connection.begin():
+        if (await connection.execute(insert_link)).scalar_one_or_none() is not None:
+            return
 
-    if saved_id is None:
-        raise TelegramUserLinkConflictError
+        # A separate statement sees the committed row after either unique index blocked the insert.
+        confirm_chat = (
+            update(telegram_users)
+            .values(private_chat_id=func.coalesce(columns.private_chat_id, link.private_chat_id))
+            .where(
+                columns.telegram_user_id == link.telegram_user_id,
+                columns.backend_user_id == link.backend_user_id,
+            )
+            .returning(columns.telegram_user_id)
+        )
+        if link.private_chat_id is not None:
+            confirm_chat = confirm_chat.where(
+                or_(columns.private_chat_id.is_(None), columns.private_chat_id == link.private_chat_id)
+            )
+        if (await connection.execute(confirm_chat)).scalar_one_or_none() is None:
+            raise TelegramUserLinkConflictError
