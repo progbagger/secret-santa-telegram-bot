@@ -24,6 +24,33 @@ uv run --locked --env-file .env secret-santa-telegram-bot
 
 Для polling используй токен без активного webhook и запускай один процесс на токен. Остановить процесс можно через `Ctrl+C` или `SIGTERM`. Сервисный токен запрашивается при первом обращении к API и хранится в памяти процесса.
 
+## PostgreSQL бота
+
+База бота хранит связи между ID пользователей Telegram и бэкенда, а также ID подтверждённых личных чатов для доставки приглашений. Подключение хранилища к `/start` будет отдельной задачей; для текущего запуска polling база не требуется.
+
+Для запуска базы установи Docker с Compose и добавь в `.env` в корне репозитория:
+
+```dotenv
+POSTGRES_PASSWORD='replace_with_bot_db_password'
+```
+
+`POSTGRES_DB` и `POSTGRES_USER` можно задать при создании базы; по умолчанию используются `secret_santa_telegram_bot` и `secret_santa_bot` соответственно.
+
+```bash
+docker compose up -d --wait postgres
+docker compose run --rm migrate
+```
+
+Сервис `migrate` применяет все миграции Alembic до `head`. Он подключается к `postgres:5432` внутри сети Compose. Порт БД на хосте не опубликован. Данные хранятся в томе `postgres-data` и сохраняются при пересоздании контейнера и после `docker compose down`.
+
+Для миграции отдельно запущенной БД задай `POSTGRES_HOST` и при необходимости `POSTGRES_PORT` (по умолчанию `5432`) вместе с учётными данными и выполни `uv run --locked --env-file .env alembic upgrade head`.
+
+Функциональные тесты хранилища поднимают собственную PostgreSQL в Docker и применяют миграцию к пустой базе. При недоступном Docker эти тесты пропускаются.
+
+```bash
+uv run --locked pytest tests/functional/test_telegram_user_repository.py
+```
+
 ## Обновление SDK бэкенда
 
 Клиент в `src/secret_santa_telegram_bot/repositories/backend_sdk/` генерируется OpenAPI Generator с транспортом `aiohttp`. Версию исходного коммита бэкенда фиксирует `openapi/secret-santa-backend.revision`.
