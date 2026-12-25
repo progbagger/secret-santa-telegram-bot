@@ -33,15 +33,27 @@ log="$RUNNER_TEMP/production.log"
 status=0
 case "$OPERATION" in
     trial)
+        case "$PRODUCTION_ARCH" in
+            amd64|arm64) expected_platform="linux/$PRODUCTION_ARCH" ;;
+            *) fail 'Ожидалась архитектура amd64 или arm64' ;;
+        esac
         release="$RUNNER_TEMP/release"
         jq -e --arg sha "$SOURCE_SHA" '.sha == $sha' "$release/release.json" > /dev/null \
             || fail 'Артефакт относится к другому SHA'
+        jq -e --arg platform "$expected_platform" '.platform == $platform' "$release/release.json" > /dev/null \
+            || fail "Для production нужен артефакт $expected_platform"
         image=$(jq -er '.image' "$release/release.json")
         checksum=$(jq -er '.archive_sha256' "$release/release.json")
         [[ "$image" =~ ^sha256:[0-9a-f]{64}$ && "$checksum" =~ ^[0-9a-f]{64}$ && \
            "$GITHUB_RUN_ID" =~ ^[1-9][0-9]{0,19}$ ]] || fail 'Неверные данные релиза'
-        printf '%s  %s\n' "$checksum" "$release/image.tar.gz" | sha256sum --check --status \
+        printf '%s  %s\n' "$checksum" "$release/image.tar.gz" | sha256sum -c - > /dev/null 2>&1 \
             || fail 'Контрольная сумма скачанного архива не совпала'
+        docker image load --quiet --input "$release/image.tar.gz" > /dev/null \
+            || fail 'Не удалось загрузить проверяемый архив'
+        platform=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image") \
+            || fail 'Архив не содержит образ с ожидаемым Docker ID'
+        [[ "$platform" == "$expected_platform" ]] || fail "Платформа образа $platform: ожидалась $expected_platform"
+
         present=$(remote has-image "$image" < /dev/null)
         case "$present" in
             present) archive=/dev/null ;;

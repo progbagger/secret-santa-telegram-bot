@@ -10,18 +10,29 @@ on:
         type: boolean
         default: false
     outputs:
-      image_artifact:
-        value: ${{ jobs.checks.outputs.image_artifact }}
+      amd64_artifact:
+        value: ${{ jobs.checks.outputs.amd64_artifact }}
+      arm64_artifact:
+        value: ${{ jobs.checks.outputs.arm64_artifact }}
 
 permissions:
   contents: read
 
 jobs:
   checks:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     outputs:
-      image_artifact: ${{ steps.archive.outputs.name }}
+      amd64_artifact: ${{ steps.archive.outputs.amd64_artifact }}
+      arm64_artifact: ${{ steps.archive.outputs.arm64_artifact }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -42,9 +53,13 @@ jobs:
           docker info --format '{{.ServerVersion}}'
           uv run --locked pytest
       - name: Собрать и запустить Compose
+        env:
+          PLATFORM: linux/${{ matrix.arch }}
         run: |
-          docker build --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+          docker build --platform "$PLATFORM" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --tag secret-santa-bot:checked .
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' secret-santa-bot:checked)" = "$PLATFORM"
           uv run --locked python -m tests.functional.compose_smoke secret-santa-bot:checked
       - name: Сохранить проверенный образ
         if: inputs.save_image
@@ -52,20 +67,21 @@ jobs:
         shell: bash
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
+          ARCH: ${{ matrix.arch }}
         run: |
           [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
           image=$(docker image inspect --format '{{.Id}}' secret-santa-bot:checked)
           cd "$RUNNER_TEMP"
           docker image save secret-santa-bot:checked | gzip -1 > image.tar.gz
           checksum=$(sha256sum image.tar.gz | cut -d ' ' -f 1)
-          jq -n --arg sha "$SOURCE_SHA" --arg image "$image" --arg checksum "$checksum" \
-            '{sha:$sha,image:$image,archive_sha256:$checksum}' > release.json
-          echo "name=release-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-          printf 'Коммит `%s` → образ `%s`\n' "$SOURCE_SHA" "$image" >> "$GITHUB_STEP_SUMMARY"
+          jq -n --arg sha "$SOURCE_SHA" --arg image "$image" --arg checksum "$checksum" --arg platform "linux/$ARCH" \
+            '{sha:$sha,image:$image,archive_sha256:$checksum,platform:$platform}' > release.json
+          echo "${ARCH}_artifact=release-$ARCH-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          printf 'Коммит `%s` → образ `%s` (`linux/%s`)\n' "$SOURCE_SHA" "$image" "$ARCH" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: inputs.save_image
         with:
-          name: ${{ steps.archive.outputs.name }}
+          name: release-${{ matrix.arch }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/release.json
             ${{ runner.temp }}/image.tar.gz

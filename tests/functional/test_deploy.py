@@ -78,11 +78,12 @@ def deploy_images(tmp_path_factory: pytest.TempPathFactory) -> Iterator[dict[str
         "startup-failure": f"{prefix}:startup-failure",
         "readiness-failure": f"{prefix}:readiness-failure",
         "readiness-pending": f"{prefix}:readiness-pending",
+        "foreign-platform": f"{prefix}:foreign-platform",
     }
 
-    def build(tag: str, context: Path) -> None:
+    def build(tag: str, context: Path, *options: str) -> None:
         result = subprocess.run(
-            ["docker", "build", "--tag", tag, str(context)], capture_output=True, text=True, timeout=300
+            ["docker", "build", *options, "--tag", tag, str(context)], capture_output=True, text=True, timeout=300
         )
         assert result.returncode == 0, result.stderr
 
@@ -101,6 +102,9 @@ def deploy_images(tmp_path_factory: pytest.TempPathFactory) -> Iterator[dict[str
             (directory / "0002.py").write_text(REVISION.format(after_upgrade=after_upgrade))
             (directory / "Dockerfile").write_text(f"FROM {images['baseline']}\n{instructions}\n")
             build(images[variant], directory)
+
+        (directory / "Dockerfile").write_text("FROM scratch\nLABEL deploy-test=foreign-platform\n")
+        build(images["foreign-platform"], directory, "--platform", "linux/386")
 
         yield {
             name: subprocess.check_output(
@@ -365,6 +369,22 @@ async def test_server_rejects_bad_archive_before_stopping_bot(server: Server) ->
     assert "Контрольная сумма архива образа не совпала" in bad_checksum.output
     assert "Архив не содержит ожидаемый образ" in wrong_image.output
     assert await server.containers() == {server.baseline: ("running", "unless-stopped")}
+
+
+async def test_server_rejects_cached_image_for_another_platform_before_stopping_bot(server: Server) -> None:
+    # arrange
+    image = server.images["foreign-platform"]
+    assert (await server.deploy("has-image", image)).success() == "present"
+
+    # act
+    result = await server.trial("foreign-platform")
+
+    # assert
+    assert result.code == 1
+    assert "Платформа образа linux/386 не совпадает" in result.output
+    assert await server.containers() == {server.baseline: ("running", "unless-stopped")}
+    assert await server.sql("SELECT version_num FROM alembic_version") == "0001"
+    assert not (server.directory / ".production" / "backups").exists()
 
 
 async def test_parallel_operation_is_rejected_and_interrupted_trial_can_be_rolled_back(server: Server) -> None:
