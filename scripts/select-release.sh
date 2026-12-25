@@ -22,31 +22,14 @@ esac
 workflow="repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml"
 if [[ -n "$PR_NUMBER" ]]; then
     [[ "$PR_NUMBER" =~ ^[1-9][0-9]{0,8}$ ]] || fail 'Неверный номер PR'
-    reviews=$(gh api graphql -f owner="${GITHUB_REPOSITORY%%/*}" -f repo="${GITHUB_REPOSITORY#*/}" \
-        -F number="$PR_NUMBER" -f query='
-          query($owner: String!, $repo: String!, $number: Int!) {
-            repository(owner: $owner, name: $repo) {
-              pullRequest(number: $number) {
-                state baseRefName headRefOid reviewDecision
-                latestOpinionatedReviews(first: 100, writersOnly: true) {
-                  pageInfo { hasNextPage }
-                  nodes { state commit { oid } }
-                }
-              }
-            }
-          }')
+    pull_request=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")
+    jq -e --arg sha "$SOURCE_SHA" '.state == "open" and .base.ref == "main" and .head.sha == $sha' \
+        <<< "$pull_request" > /dev/null || fail 'Нужен текущий SHA открытого PR в main'
+    runs=$(gh api "$workflow/runs?event=pull_request&status=success&head_sha=$SOURCE_SHA&per_page=100")
     jq -e --arg sha "$SOURCE_SHA" '
-      .data.repository.pullRequest |
-      .state == "OPEN" and .baseRefName == "main" and .headRefOid == $sha and
-      (.reviewDecision == null or .reviewDecision == "APPROVED") and
-      .latestOpinionatedReviews.pageInfo.hasNextPage == false and
-      (any(.latestOpinionatedReviews.nodes[]; .state == "APPROVED" and .commit.oid == $sha)) and
-      (all(.latestOpinionatedReviews.nodes[]; .state != "CHANGES_REQUESTED"))
-    ' <<< "$reviews" > /dev/null || fail 'Текущий SHA открытого PR в main должен иметь действующий аппрув'
-    verified=$(gh api "$workflow/runs?event=pull_request&status=success&head_sha=$SOURCE_SHA&per_page=100" \
-        --jq ".workflow_runs | any(.head_sha == \"$SOURCE_SHA\" and .conclusion == \"success\")")
-    [[ "$verified" == true ]] || fail 'Для SHA не найден успешный CI pull request'
-    printf 'Подтверждён SHA %s для PR #%s\n' "$SOURCE_SHA" "$PR_NUMBER"
+      any(.workflow_runs[]; .head_sha == $sha and .conclusion == "success" and .event == "pull_request")
+    ' <<< "$runs" > /dev/null || fail 'Для SHA не найден успешный CI pull request'
+    printf 'SHA %s — текущий коммит PR #%s с успешным CI\n' "$SOURCE_SHA" "$PR_NUMBER"
     exit 0
 fi
 

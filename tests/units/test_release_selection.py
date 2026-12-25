@@ -7,39 +7,35 @@ import pytest
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "select-release.sh"
 SHA = "a" * 40
+GREEN_CI = {"head_sha": SHA, "event": "pull_request", "conclusion": "success"}
 
 
 @pytest.mark.parametrize(
-    ("head", "reviews", "ci", "expected"),
+    ("pull_request_overrides", "workflow_runs", "expected"),
     [
-        (SHA, [{"state": "APPROVED", "commit": {"oid": SHA}}], True, 0),
-        (SHA, [{"state": "APPROVED", "commit": {"oid": SHA}}], False, 1),
-        (SHA, [{"state": "DISMISSED", "commit": {"oid": SHA}}], True, 1),
-        (SHA, [{"state": "APPROVED", "commit": {"oid": "b" * 40}}], True, 1),
-        ("b" * 40, [{"state": "APPROVED", "commit": {"oid": SHA}}], True, 1),
-        (SHA, [{"state": "APPROVED", "commit": {"oid": SHA}}, {"state": "CHANGES_REQUESTED"}], True, 1),
+        ({}, [GREEN_CI], 0),
+        ({"state": "closed"}, [GREEN_CI], 1),
+        ({"base": {"ref": "develop"}}, [GREEN_CI], 1),
+        ({"head": {"sha": "b" * 40}}, [GREEN_CI], 1),
+        ({}, [], 1),
+        ({}, [GREEN_CI | {"head_sha": "b" * 40}], 1),
+        ({}, [GREEN_CI | {"conclusion": "failure"}], 1),
+        ({}, [GREEN_CI | {"event": "push"}], 1),
     ],
+    ids=["no-review", "closed", "wrong-base", "stale-head", "no-run", "other-sha", "failed-ci", "not-pr-ci"],
 )
-def test_trial_requires_green_ci_and_current_commit_approval(
-    tmp_path: Path, head: str, reviews: list[dict[str, object]], ci: bool, expected: int
+def test_trial_requires_open_pr_and_green_ci_for_its_current_sha(
+    tmp_path: Path, pull_request_overrides: dict[str, object], workflow_runs: list[dict[str, str]], expected: int
 ) -> None:
     # arrange
     response = {
-        "data": {
-            "repository": {
-                "pullRequest": {
-                    "state": "OPEN",
-                    "baseRefName": "main",
-                    "headRefOid": head,
-                    "reviewDecision": None,
-                    "latestOpinionatedReviews": {"pageInfo": {"hasNextPage": False}, "nodes": reviews},
-                }
-            }
-        }
-    }
+        "state": "open",
+        "base": {"ref": "main"},
+        "head": {"sha": SHA},
+    } | pull_request_overrides
     fake = tmp_path / "gh"
     fake.write_text(
-        '#!/bin/sh\ncase "$2" in\n  graphql) printf "%s\\n" "$FAKE_PR";;\n  *) printf "%s" "$FAKE_CI";;\nesac\n'
+        '#!/bin/sh\ncase "$2" in\n  */pulls/12) printf "%s\\n" "$FAKE_PR";;\n  *) printf "%s\\n" "$FAKE_CI";;\nesac\n'
     )
     fake.chmod(0o700)
     environment = os.environ | {
@@ -51,7 +47,7 @@ def test_trial_requires_green_ci_and_current_commit_approval(
         "TRIAL_ID": "",
         "SOURCE_SHA": SHA,
         "FAKE_PR": json.dumps(response),
-        "FAKE_CI": "true\n" if ci else "false\n",
+        "FAKE_CI": json.dumps({"workflow_runs": workflow_runs}),
     }
 
     # act

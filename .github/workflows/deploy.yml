@@ -21,13 +21,12 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: production
-  cancel-in-progress: false
-
 jobs:
   authorize:
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      github.actor_id == github.repository_owner_id &&
+      github.triggering_actor == github.repository_owner
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -38,7 +37,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Проверить входные данные, CI и аппрув
+      - name: Проверить входные данные и CI
         env:
           GH_TOKEN: ${{ github.token }}
           OPERATION: ${{ inputs.operation }}
@@ -56,14 +55,21 @@ jobs:
       save_image: true
 
   production:
+    # При повторе отдельного job проверка authorize может не выполняться заново.
     if: >-
-      !cancelled() && needs.authorize.result == 'success' &&
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      github.actor_id == github.repository_owner_id &&
+      github.triggering_actor == github.repository_owner &&
+      needs.authorize.result == 'success' &&
       ((inputs.operation == 'trial' && inputs.pull_request != '' && needs.verify.result == 'success') ||
       ((inputs.operation != 'trial' || inputs.pull_request == '') && needs.verify.result == 'skipped'))
     needs: [authorize, verify]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: production
+    concurrency:
+      group: production
+      cancel-in-progress: false
     permissions:
       contents: read
       actions: read
@@ -108,7 +114,7 @@ jobs:
           run-id: ${{ steps.release.outputs.release_run }}
           name: ${{ steps.release.outputs.image_artifact }}
           path: ${{ runner.temp }}/release
-      - name: Повторно проверить аппрув после ожидания production
+      - name: Повторно проверить текущий SHA PR и CI перед подключением
         if: inputs.operation == 'trial' && inputs.pull_request != ''
         env:
           GH_TOKEN: ${{ github.token }}
