@@ -50,9 +50,18 @@ if [[ -n "$PR_NUMBER" ]]; then
     exit 0
 fi
 
+# Для main конкретный артефакт выбирает production-job, когда доступна переменная окружения.
+if [[ $# == 0 ]]; then
+    exit 0
+fi
+case "$1" in
+    amd64|arm64) arch="$1" ;;
+    *) fail 'Ожидалась архитектура amd64 или arm64' ;;
+esac
+
 runs=$(gh api "$workflow/runs?event=push&branch=main&status=success&head_sha=$SOURCE_SHA&per_page=100")
 while read -r run attempt; do
-    artifact="release-$attempt"
+    artifact="release-$arch-$attempt"
     available=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts?name=$artifact" \
         --jq '.artifacts | any(.expired == false)')
     if [[ "$available" == true ]]; then
@@ -65,4 +74,4 @@ done < <(jq -r --arg sha "$SOURCE_SHA" '
   select(.head_sha == $sha and .head_branch == "main" and .event == "push" and .conclusion == "success") |
   [.id, .run_attempt] | @tsv
 ' <<< "$runs")
-fail 'Для SHA не найден доступный артефакт успешного CI main'
+fail "Для SHA не найден доступный артефакт $arch успешного CI main"

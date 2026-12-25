@@ -314,6 +314,11 @@ class Deployment:
             raise DeployError(f"Пробный запуск {trial_id} уже завершён; начни новый запуск в Actions")
 
         self.load_image(image, checksum)
+        platform = self.docker("image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", image)
+        server_platform = self.docker("version", "--format", "{{.Server.Os}}/{{.Server.Arch}}")
+        if platform != server_platform:
+            raise DeployError(f"Платформа образа {platform} не совпадает с платформой Docker {server_platform}")
+
         self.retain_image(image)
         before, target = self.revision(), self.target_revision(image)
         report(f"Пробный запуск {trial_id}: {active.image} → {image}; Alembic {before} → {target}")

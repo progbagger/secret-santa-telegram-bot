@@ -59,3 +59,48 @@ def test_trial_requires_green_ci_and_current_commit_approval(
 
     # assert
     assert result.returncode == expected, result.stderr
+
+
+@pytest.mark.parametrize(("arch", "available"), [("arm64", True), ("amd64", True), ("amd64", False)])
+def test_main_trial_selects_artifact_for_requested_arch(tmp_path: Path, arch: str, available: bool) -> None:
+    # arrange
+    fake = tmp_path / "gh"
+    fake.write_text(
+        '#!/bin/sh\ncase "$2" in\n'
+        '  */workflows/*/runs\\?*) printf "%s\\n" "$FAKE_RUNS";;\n'
+        '  */100/artifacts\\?name=release-1) printf "true\\n";;\n'
+        '  */101/artifacts\\?name=release-"$TARGET_ARCH"-1) printf "%s\\n" "$ARTIFACT_AVAILABLE";;\n'
+        '  */101/artifacts\\?name=release-*-1) printf "true\\n";;\n'
+        '  */artifacts\\?*) printf "false\\n";;\n'
+        "esac\n"
+    )
+    fake.chmod(0o700)
+    runs = [
+        {"id": run, "head_sha": SHA, "head_branch": "main", "event": "push", "conclusion": "success", "run_attempt": 1}
+        for run in (100, 101)
+    ]
+    output = tmp_path / "outputs"
+    environment = os.environ | {
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "GITHUB_REPOSITORY": "example/secret-santa-bot",
+        "GITHUB_OUTPUT": str(output),
+        "OPERATION": "trial",
+        "PR_NUMBER": "",
+        "TRIAL_ID": "",
+        "SOURCE_SHA": SHA,
+        "FAKE_RUNS": json.dumps({"workflow_runs": runs}),
+        "TARGET_ARCH": arch,
+        "ARTIFACT_AVAILABLE": "true" if available else "false",
+    }
+
+    # act
+    result = subprocess.run(["bash", str(SCRIPT), arch], env=environment, capture_output=True, text=True, timeout=10)
+
+    # assert
+    if available:
+        assert result.returncode == 0, result.stderr
+        assert output.read_text() == f"release_run=101\nimage_artifact=release-{arch}-1\n"
+    else:
+        assert result.returncode == 1
+        assert f"артефакт {arch}" in result.stderr
+        assert not output.exists()

@@ -34,15 +34,11 @@ jobs:
       contents: read
       actions: read
       pull-requests: read
-    outputs:
-      release_run: ${{ steps.select.outputs.release_run }}
-      image_artifact: ${{ steps.select.outputs.image_artifact }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Проверить входные данные, CI и аппрув
-        id: select
         env:
           GH_TOKEN: ${{ github.token }}
           OPERATION: ${{ inputs.operation }}
@@ -76,12 +72,41 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Выбрать артефакт для платформы production
+        if: inputs.operation == 'trial'
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPERATION: ${{ inputs.operation }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          PR_NUMBER: ${{ inputs.pull_request }}
+          TRIAL_ID: ${{ inputs.trial_id }}
+          PRODUCTION_ARCH: ${{ vars.PRODUCTION_ARCH || 'arm64' }}
+          AMD64_ARTIFACT: ${{ needs.verify.outputs.amd64_artifact }}
+          ARM64_ARTIFACT: ${{ needs.verify.outputs.arm64_artifact }}
+        run: |
+          case "$PRODUCTION_ARCH" in
+            amd64) artifact="$AMD64_ARTIFACT" ;;
+            arm64) artifact="$ARM64_ARTIFACT" ;;
+            *) echo 'PRODUCTION_ARCH должен быть amd64 или arm64' >&2; exit 1 ;;
+          esac
+          echo "arch=$PRODUCTION_ARCH" >> "$GITHUB_OUTPUT"
+          if [[ -z "$PR_NUMBER" ]]; then
+            bash scripts/select-release.sh "$PRODUCTION_ARCH"
+          else
+            if [[ -z "$artifact" ]]; then
+              echo "Не собран артефакт PR для $PRODUCTION_ARCH" >&2
+              exit 1
+            fi
+            printf 'release_run=%s\nimage_artifact=%s\n' "$GITHUB_RUN_ID" "$artifact" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         if: inputs.operation == 'trial'
         with:
           github-token: ${{ github.token }}
-          run-id: ${{ needs.authorize.outputs.release_run || github.run_id }}
-          name: ${{ needs.authorize.outputs.image_artifact || needs.verify.outputs.image_artifact }}
+          run-id: ${{ steps.release.outputs.release_run }}
+          name: ${{ steps.release.outputs.image_artifact }}
           path: ${{ runner.temp }}/release
       - name: Повторно проверить аппрув после ожидания production
         if: inputs.operation == 'trial' && inputs.pull_request != ''
@@ -97,6 +122,7 @@ jobs:
           OPERATION: ${{ inputs.operation }}
           SOURCE_SHA: ${{ inputs.source_sha }}
           TRIAL_ID: ${{ inputs.trial_id }}
+          PRODUCTION_ARCH: ${{ steps.release.outputs.arch }}
           SSH_HOST: ${{ vars.PRODUCTION_HOST }}
           SSH_PORT: ${{ vars.PRODUCTION_SSH_PORT }}
           SSH_USER: ${{ vars.PRODUCTION_SSH_USER }}
