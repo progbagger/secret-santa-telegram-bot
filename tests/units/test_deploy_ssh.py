@@ -1,5 +1,6 @@
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -19,7 +20,7 @@ def test_ssh_forced_command_rejects_requests_other_than_deploy_with_a_full_sha(
 
     # act
     result = subprocess.run(
-        ["bash", ROOT / "scripts/deploy-ssh.sh"],
+        [sys.executable, "-I", ROOT / "scripts/deploy-ssh.py", "request"],
         cwd=tmp_path,
         env=environment,
         capture_output=True,

@@ -2,6 +2,7 @@ import asyncio
 import fcntl
 import json
 import shutil
+import socket
 import subprocess
 import sys
 from collections.abc import AsyncIterator, Iterator
@@ -16,6 +17,15 @@ from tests.functional.compose_smoke import telegram
 from tests.functional.http_support import serve_http
 
 ROOT = Path(__file__).resolve().parents[2]
+SERVE = """\
+import runpy
+import socket
+import sys
+
+code = runpy.run_path(sys.argv[1])
+with socket.socket(fileno=0) as connection:
+    raise SystemExit(code["serve"](connection, tuple(sys.argv[2:])))
+"""
 TEST_MIGRATION = """\
 from alembic import op
 
@@ -77,6 +87,7 @@ def base_image() -> Iterator[str]:
 class Server:
     project: str
     directory: Path
+    state_directory: Path
     upstream: Path
     base_image: str
     releases: list[str]
@@ -94,8 +105,46 @@ class Server:
         return sha
 
     async def deploy(self, sha: str) -> CommandResult:
-        return await command(
-            sys.executable, "scripts/deploy.py", "--project", self.project, sha, directory=self.directory
+        client, worker = socket.socketpair()
+        with client, worker:
+            process = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-c",
+                SERVE,
+                ROOT / "scripts/deploy-ssh.py",
+                sys.executable,
+                "-I",
+                ROOT / "scripts/deploy.py",
+                "--project",
+                self.project,
+                "--state-directory",
+                self.state_directory,
+                cwd=self.directory,
+                stdin=worker.fileno(),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            worker.close()
+            client.setblocking(False)
+            reader, writer = await asyncio.open_connection(sock=client)
+            try:
+                writer.write(f"{sha}\n".encode())
+                await writer.drain()
+                writer.write_eof()
+                response = await asyncio.wait_for(reader.read(), timeout=240)
+                _, errors = await asyncio.wait_for(process.communicate(), timeout=10)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+                if process.returncode is None:
+                    process.kill()
+                    await process.wait()
+        message, _, status = response.rpartition(b"\0")
+        assert not errors, errors.decode()
+        assert (process.returncode, status) in ((0, b"OK\n"), (1, b"ERROR\n")), response
+        return CommandResult(
+            0 if status == b"OK\n" else 1,
+            message.decode(),
         )
 
     async def compose(self, *args: str) -> CommandResult:
@@ -128,27 +177,37 @@ class Server:
 
 
 @pytest.fixture
-async def server(tmp_path: Path, base_image: str) -> AsyncIterator[Server]:
+async def server(tmp_path: Path, base_image: str, request: pytest.FixtureRequest) -> AsyncIterator[Server]:
     upstream = tmp_path / "upstream"
     directory = tmp_path / "checkout"
     upstream.mkdir()
     project = f"deploy-{uuid4().hex}"
-    server = Server(project, directory, upstream, base_image, [])
+    server = Server(project, directory, tmp_path / "deploy-state", upstream, base_image, [])
 
     (await command("git", "init", "--initial-branch", "main", directory=upstream)).success()
     (await command("git", "config", "user.name", "Deploy Test", directory=upstream)).success()
     (await command("git", "config", "user.email", "deploy@example.test", directory=upstream)).success()
-    for path in ("compose.yaml", ".dockerignore", ".gitignore", "scripts/deploy.py", "scripts/deploy-ssh.sh"):
+    for path in ("compose.yaml", ".dockerignore", ".gitignore", "scripts/deploy.py", "scripts/deploy-ssh.py"):
         destination = upstream / path
         destination.parent.mkdir(exist_ok=True, parents=True)
         shutil.copyfile(ROOT / path, destination)
     await server.commit("LABEL deploy-test=baseline")
     (await command("git", "clone", str(upstream), str(directory), directory=tmp_path)).success()
 
+    protected_config = directory / ".production" / "bot-proxy.json"
+    protected_config.parent.mkdir()
+    protected_config.write_text("{}")
+    legacy = getattr(request, "param", False)
+    if legacy:
+        legacy_directory = tmp_path / "legacy"
+        legacy_directory.mkdir()
+        shutil.copyfile(protected_config, legacy_directory / protected_config.name)
+    legacy_config = tmp_path / "legacy" / protected_config.name if legacy else protected_config
     proxy = {
         "image": base_image,
         "command": ["python", "-c", "import time; time.sleep(3600)"],
-        "healthcheck": {"test": ["CMD", "true"], "interval": "1s", "timeout": "2s"},
+        "healthcheck": {"test": ["CMD", "test", "-r", "/tmp/bot-proxy.json"], "interval": "1s", "timeout": "2s"},
+        "volumes": [f"{legacy_config}:/tmp/bot-proxy.json:ro"],
     }
     if sys.platform == "linux":
         proxy["extra_hosts"] = ["host.docker.internal:host-gateway"]
@@ -173,6 +232,9 @@ async def server(tmp_path: Path, base_image: str) -> AsyncIterator[Server]:
         (directory / ".env").write_text("\n".join(f"{key}={value}" for key, value in settings.items()) + "\n")
         try:
             (await server.compose("up", "--no-build", "--wait", "--wait-timeout", "75")).success()
+            if legacy:
+                proxy["volumes"] = [f"{protected_config}:/tmp/bot-proxy.json:ro"]
+                (directory / "compose.override.yaml").write_text(json.dumps(override))
             yield server
         finally:
             (await server.compose("down", "--volumes", "--remove-orphans")).success()
@@ -234,6 +296,29 @@ async def test_duplicate_and_stale_release_do_not_replace_the_running_bot(server
     assert await server.container("bot") == bot
 
 
+@pytest.mark.parametrize("server", [True], indirect=True)
+async def test_cutover_moves_proxy_mount_and_keeps_it_for_later_deployments(server: Server) -> None:
+    # arrange
+    old_bot, postgres, old_proxy = [await server.container(service) for service in ("bot", "postgres", "proxy")]
+    sha = await server.commit("LABEL deploy-test=cutover")
+
+    # act
+    (await server.deploy(sha)).success()
+    proxy = await server.container("proxy")
+    bot = await server.container("bot")
+    later = await server.commit("LABEL deploy-test=later")
+    (await server.deploy(later)).success()
+
+    # assert
+    assert proxy != old_proxy
+    assert bot != old_bot
+    mount = '{{range .Mounts}}{{if eq .Destination "/tmp/bot-proxy.json"}}{{.Source}} {{.RW}}{{end}}{{end}}'
+    assert await server.inspect(proxy, mount) == f"{server.directory / '.production/bot-proxy.json'} false"
+    assert await server.inspect(await server.container("bot"), "{{.HostConfig.NetworkMode}}") == f"container:{proxy}"
+    assert await server.container("proxy") == proxy
+    assert await server.container("postgres") == postgres
+
+
 @pytest.mark.parametrize(
     ("dockerfile", "migration", "stage", "baseline_running"),
     [
@@ -273,7 +358,7 @@ async def test_parallel_deploy_is_rejected_before_touching_containers(server: Se
     # arrange
     bot = await server.container("bot")
     sha = await server.commit("LABEL deploy-test=parallel")
-    directory = server.directory / ".production"
+    directory = server.state_directory
     directory.mkdir()
 
     # act
@@ -300,4 +385,17 @@ async def test_deploy_rejects_a_commit_outside_main(server: Server) -> None:
     # assert
     assert result.code == 1
     assert "SHA не принадлежит origin/main" in result.output
+    assert await server.container("bot") == bot
+
+
+async def test_socket_rejects_malformed_sha(server: Server) -> None:
+    # arrange
+    bot = await server.container("bot")
+
+    # act
+    result = await server.deploy("not-a-full-sha")
+
+    # assert
+    assert result.code == 1
+    assert result.output.strip() == "Нужен один полный SHA"
     assert await server.container("bot") == bot

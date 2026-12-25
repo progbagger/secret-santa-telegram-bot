@@ -32,10 +32,11 @@ class BotContainer:
 
 
 class Deployment:
-    def __init__(self, project: str, sha: str, lock_fd: int) -> None:
+    def __init__(self, project: str, sha: str, state_directory: Path, lock_fd: int) -> None:
         self.project = project
         self.sha = sha
         self.lock_fd = lock_fd
+        self.started_revision = state_directory / "started-revision"
         self.image_prefix = f"{project}-bot:"
         self.image = self.image_prefix + sha
 
@@ -99,9 +100,20 @@ class Deployment:
         if journal.exists() and json.loads(journal.read_text())["trial"] is not None:
             raise DeployError("Сначала заверши пробную выкладку прежнего workflow")
 
-        self.run("git", "fetch", "--no-tags", "origin", "main", timeout=120)
-        if not self.is_ancestor(self.sha, "FETCH_HEAD"):
+        self.run("git", "fetch", "--no-tags", "origin", "refs/heads/main", timeout=120)
+        kind = self.run("git", "cat-file", "-t", self.sha, allowed=(0, 128)).stdout.strip()
+        if kind != "commit" or not self.is_ancestor(self.sha, "FETCH_HEAD"):
             raise DeployError("SHA не принадлежит origin/main")
+
+        if self.started_revision.exists():
+            started = self.started_revision.read_text().strip()
+            if not SHA.fullmatch(started):
+                raise DeployError("Некорректный SHA в состоянии деплоя")
+            if started != self.sha and self.is_ancestor(self.sha, started):
+                report(f"Пропущен устаревший SHA {self.sha}: уже начато обновление до {started}")
+                return
+            if not self.is_ancestor(started, self.sha):
+                raise DeployError("Истории запрошенного SHA и последней попытки разошлись")
 
         previous = self.containers()
         if sum(container.status not in STOPPED for container in previous) > 1:
@@ -122,19 +134,27 @@ class Deployment:
                 report(f"Пропущен устаревший SHA {self.sha}: есть более новая версия {previous_sha}")
                 return
 
-        if self.run("git", "cat-file", "-e", f"{self.sha}:scripts/deploy-ssh.sh", allowed=(0, 128)).returncode != 0:
-            raise DeployError("Этот SHA ещё не поддерживает одноэтапный деплой")
+        if self.run("git", "cat-file", "-e", f"{self.sha}:scripts/deploy-ssh.py", allowed=(0, 128)).returncode != 0:
+            raise DeployError("Этот SHA ещё не поддерживает деплой через systemd")
         self.run("git", "switch", "--detach", "--no-overwrite-ignore", self.sha)
         report(f"Сборка образа для {self.sha}")
         self.compose("build", "bot", timeout=900)
         self.compose("up", "--detach", "--wait", "--wait-timeout", "60", "--no-recreate", "postgres", timeout=90)
 
+        temporary = self.started_revision.with_suffix(".tmp")
+        temporary.write_text(f"{self.sha}\n")
+        temporary.replace(self.started_revision)
         for container in previous:
             self.run("docker", "update", "--restart", "no", container.id)
             if container.status not in STOPPED:
                 self.run("docker", "stop", "--time", "15", container.id)
         if any(container.status not in STOPPED for container in self.containers()):
             raise DeployError("Прежний poller не остановлен")
+
+        if "proxy" in self.compose("config", "--services").splitlines():
+            # На первом деплое Compose заменит proxy при изменении пути к bind mount.
+            report("Проверка готовности прокси")
+            self.compose("up", "--detach", "--no-deps", "--wait", "--wait-timeout", "60", "proxy", timeout=90)
 
         report("Применение миграций PostgreSQL")
         self.compose(
@@ -178,6 +198,7 @@ class Deployment:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", required=True, help="имя постоянного проекта Docker Compose")
+    parser.add_argument("--state-directory", type=Path, default=Path(".production"))
     parser.add_argument("sha", help="полный SHA коммита из main")
     args = parser.parse_args()
     if not SHA.fullmatch(args.sha) or not PROJECT.fullmatch(args.project):
@@ -185,14 +206,14 @@ def main() -> int:
 
     os.umask(0o077)
     try:
-        directory = Path(".production")
+        directory = args.state_directory
         directory.mkdir(mode=0o700, exist_ok=True)
         with (directory / "lock").open("a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise DeployError("Уже выполняется другая операция деплоя") from None
-            Deployment(args.project, args.sha, lock.fileno()).deploy()
+            Deployment(args.project, args.sha, directory, lock.fileno()).deploy()
     except DeployError as error:
         report(f"Ошибка деплоя: {error}")
         return 1

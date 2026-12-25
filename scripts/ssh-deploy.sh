@@ -4,7 +4,7 @@ umask 077
 
 port=${SSH_PORT:-22}
 if ! [[ "$DEPLOY_SHA" =~ ^[0-9a-f]{40}$ && "$SSH_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.:-]*$ &&
-       "$SSH_USER" == deploy && "$port" =~ ^[1-9][0-9]{0,4}$ && "$port" -le 65535 &&
+       "$SSH_USER" == deploy-secret-santa-bot && "$port" =~ ^[1-9][0-9]{0,4}$ && "$port" -le 65535 &&
        -n "$SSH_KEY" && -n "$SSH_KNOWN_HOSTS" ]]; then
     echo 'Проверь SHA, переменные и SSH-секреты Environment production' >&2
     exit 1

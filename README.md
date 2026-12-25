@@ -62,47 +62,82 @@ uv run --locked pytest tests/functional/test_start.py tests/functional/test_tele
 
 Workflow **«Проверки»** проверяет код, запускает тесты с PostgreSQL и проверяет образ через Compose на нативных раннерах AMD64 и ARM64. **«Деплой в production»** автоматически разворачивает ровно тот SHA, который прошёл CI на `push` в `main`, если SHA получен при мерже PR с изменениями в `src/`, `migrations/`, `Dockerfile`, `.dockerignore`, `compose.yaml`, `alembic.ini`, `pyproject.toml` или `uv.lock`. Проверки открытого PR, прямой push без связанного смерженного PR и изменения только в документации или workflow не запускают выкладку.
 
-Владелец репозитория может запустить тот же деплой вручную: **Actions → Деплой в production → Run workflow → main**. Будет использован SHA ветки `main` на момент запуска. Выкладки выполняются по одной; сервер пропускает SHA уже работающей здоровой версии и SHA, который старше версии установленного контейнера.
+Владелец репозитория может запустить тот же деплой вручную: **Actions → Деплой в production → Run workflow → main**. Будет использован SHA ветки `main` на момент запуска. Выкладки выполняются по одной; сервер пропускает SHA уже работающей здоровой версии и SHA старше начатой выкладки.
 
 На Raspberry Pi Compose собирает образ `<проект>-bot:<SHA>` из выбранного коммита. После сборки сервер останавливает прежний poller, применяет миграции Alembic из нового образа и запускает `bot`, дожидаясь состояния `healthy`. Деплой использует существующие том PostgreSQL, прокси и внутреннюю сеть. Значение `BOT_IMAGE` для этой операции передаётся явно, поэтому закреплённый образ в `.env` не мешает обновлению.
 
-### Настройка окружения
+Actions передаёт `deploy <полный SHA>` по SSH. Отдельная учётка `deploy-secret-santa-bot` передаёт запрос через Unix-сокет root-owned исполнителю systemd. Git checkout, Docker и production-конфигурация недоступны на запись SSH-учётке. Исполнитель проверяет, что SHA принадлежит доверенной `origin/main`.
 
-1. В настройках репозитория создай Environment `production` и в **Deployment branches and tags** разреши только ветку `main`. Для автоматической выкладки оставь **Required reviewers** пустым.
-2. Задай переменные окружения GitHub:
+### Настройка Raspberry Pi
 
-   | Переменная | Значение |
-   | --- | --- |
-   | `PRODUCTION_HOST` | SSH-адрес сервера |
-   | `PRODUCTION_SSH_PORT` | SSH-порт, по умолчанию `22` |
-   | `PRODUCTION_SSH_USER` | `deploy` |
-
-   В секретах **этого Environment** задай приватный ключ `PRODUCTION_SSH_KEY` и `PRODUCTION_SSH_KNOWN_HOSTS` со строкой `known_hosts`, сверенной с ключом сервера по доверенному каналу. Для нестандартного порта имя в строке имеет вид `[адрес]:порт`.
-3. На Pi нужны Git, Docker с Compose и `/usr/bin/python3.14`. Пользователь `deploy` должен иметь доступ к Docker и чистому checkout в `/opt/apps/secret-santa-telegram-bot`, а `origin` — указывать на этот репозиторий. Настрой `.env` с адресами production-сервисов. Для прокси и внутренней сети используй локальный `compose.override.yaml`, исключённый из Git через `.git/info/exclude`. Ограничитель SSH использует постоянное имя Compose-проекта `secret-santa-telegram-bot`.
-4. Установи `scripts/deploy-ssh.sh` как `/usr/local/libexec/secret-santa-telegram-bot-ssh` с владельцем `root` и правами `0755`. Для выделенного ключа Actions в `authorized_keys` пользователя `deploy` задай `restrict,command="/usr/local/libexec/secret-santa-telegram-bot-ssh"` перед публичной частью ключа. Ограничитель принимает только `deploy <полный SHA>`, сервер проверяет принадлежность SHA к `origin/main`.
-
-### Переход работающей установки
-
-1. До мержа заверши пробную выкладку старого workflow, если она есть. Перед обновлением сервера убедись, что в Actions нет незавершённых задач старого деплоя.
-2. После мержа и успешного CI на `main` обнови чистый checkout и замени существующий ограничитель SSH для ключа бота. Сохрани `.env`, `compose.override.yaml`, том PostgreSQL и каталог `.production` вместе с конфигурацией прокси и прежними резервными копиями. На Pi выполни:
+1. После мержа и успешного CI на `main` убедись, что задачи старого деплоя завершились. На Pi нужны Git, Docker Compose, systemd и `/usr/bin/python3.14`. Создай свежий root-owned checkout вне `/opt/apps`, где общий пользователь `deploy` может менять каталоги.
 
    ```bash
-   (
-     set -eu
-     umask 022
-     directory=/opt/apps/secret-santa-telegram-bot
-     checkout_status=$(sudo -Hu deploy git -C "$directory" status --porcelain)
-     test -z "$checkout_status"
-     sudo -Hu deploy git -C "$directory" fetch --no-tags origin main
-     sudo -Hu deploy git -C "$directory" switch --detach --no-overwrite-ignore FETCH_HEAD
-     sudo install -o root -g root -m 0755 "$directory/scripts/deploy-ssh.sh" \
-       /usr/local/libexec/secret-santa-telegram-bot-ssh
-   )
+   directory=/srv/secret-santa-telegram-bot
+   sudo install -d -o root -g root -m 0750 "$directory"
+   sudo -H git clone --single-branch --branch main \
+     https://github.com/progbagger/secret-santa-telegram-bot.git "$directory"
+   printf '%s\n' '/compose.override.yaml' | sudo tee -a "$directory/.git/info/exclude" >/dev/null
+   sudo install -d -o root -g root -m 0700 "$directory/.production"
    ```
 
-3. Запусти **«Деплой в production»** вручную из `main`. В Actions проверь SHA и сообщение о готовности, а затем отправь боту `/start` в личном чате.
+   Проверь и перенеси в новый каталог `.env`, `compose.override.yaml` и `.production/bot-proxy.json` как обычные файлы с владельцем `root` и правами `0600`. Сохрани имя Compose-проекта `secret-santa-telegram-bot`, том `secret-santa-telegram-bot_postgres-data` и сеть `secret-santa-services`. В override сохрани `network_mode: service:proxy` и настрой bind mount прокси на файл из нового checkout. При первой выкладке старый poller остановится до пересоздания прокси; при следующих выкладках неизменившийся прокси сохраняется. Прежние резервные копии остаются в старом каталоге.
 
-Если сборка не удалась, прежний бот продолжает работать. При ошибке миграции или запуска бот может остаться недоступным. В журнале Actions указан этап ошибки; после устранения причины запусти деплой из `main` снова. Автоматического отката нет. Для дальнейших выкладок используй workflow, чтобы запуск бота и миграций проходил под общей блокировкой.
+2. Создай выделенную учётку с собственной группой. Не добавляй её в `docker` и не выдавай `sudo`. Публичный ключ Actions сохрани в `/etc/ssh/authorized_keys/deploy-secret-santa-bot` одной строкой `restrict <публичный ключ>` с владельцем `root` и правами `0644`.
+
+   ```bash
+   sudo groupadd --system deploy-secret-santa-bot
+   sudo useradd --system --gid deploy-secret-santa-bot --home-dir /var/lib/deploy-secret-santa-bot \
+     --no-create-home --shell /bin/sh --password '*' deploy-secret-santa-bot
+   sudo install -d -o root -g root -m 0755 /var/lib/deploy-secret-santa-bot /etc/ssh/authorized_keys
+   ```
+
+   Добавь в `/etc/ssh/sshd_config.d/90-secret-santa-bot-deploy.conf`:
+
+   ```sshconfig
+   Match User deploy-secret-santa-bot
+       AuthenticationMethods publickey
+       AuthorizedKeysFile /etc/ssh/authorized_keys/%u
+       ForceCommand /usr/bin/python3.14 -I /usr/local/libexec/secret-santa-bot-deploy-ssh.py request
+       DisableForwarding yes
+       PermitTTY no
+       PermitUserRC no
+   Match all
+   ```
+
+3. Из проверенного checkout установи исполнитель и юниты systemd. Эти файлы обновляет администратор отдельно от выкладки бота.
+
+   ```bash
+   directory=/srv/secret-santa-telegram-bot
+   sudo install -o root -g root -m 0644 "$directory/scripts/deploy.py" \
+     /usr/local/libexec/secret-santa-bot-deploy.py
+   sudo install -o root -g root -m 0644 "$directory/scripts/deploy-ssh.py" \
+     /usr/local/libexec/secret-santa-bot-deploy-ssh.py
+   sudo install -o root -g root -m 0644 \
+     "$directory/scripts/secret-santa-bot-deploy.socket" "$directory/scripts/secret-santa-bot-deploy@.service" \
+     /etc/systemd/system/
+   sudo systemd-analyze verify /etc/systemd/system/secret-santa-bot-deploy.socket \
+     /etc/systemd/system/secret-santa-bot-deploy@.service
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now secret-santa-bot-deploy.socket
+   sudo /usr/sbin/sshd -t && sudo systemctl reload ssh
+   ```
+
+### Настройка GitHub и первая выкладка
+
+В Environment `production` разреши только ветку `main`. Для автоматической выкладки оставь **Required reviewers** пустым.
+
+| Переменная | Значение |
+| --- | --- |
+| `PRODUCTION_HOST` | SSH-адрес сервера |
+| `PRODUCTION_SSH_PORT` | SSH-порт, по умолчанию `22` |
+| `PRODUCTION_SSH_USER` | `deploy-secret-santa-bot` |
+
+В этом же Environment задай приватный ключ `PRODUCTION_SSH_KEY` и `PRODUCTION_SSH_KNOWN_HOSTS` со строкой `known_hosts`, сверенной с ключом сервера по доверенному каналу. Для нестандартного порта имя имеет вид `[адрес]:порт`.
+
+Проверь, что у `deploy-secret-santa-bot` нет доступа к записи в Docker-сокет (`sudo -u deploy-secret-santa-bot test ! -w /var/run/docker.sock`), а SSH-вход новым ключом без команды отклоняется. Запусти **«Деплой в production»** вручную из `main`. Проверь SHA, состояние `healthy`, новый источник bind mount прокси, прежний том PostgreSQL и ответ на `/start` в личном чате. После успешной проверки отзови только прежний ключ этого workflow, сверив отпечаток и назначение; общая учётка `deploy` может обслуживать другие проекты.
+
+Если сборка не удалась, прежний бот продолжает работать. При ошибке прокси, миграций или запуска бот может остаться недоступным. Этап ошибки виден в Actions, сообщения исполнителя — в `journalctl -u 'secret-santa-bot-deploy@*.service'`. После устранения причины повтори деплой из `main`. Автоматического отката нет.
 
 ## Обновление SDK бэкенда
 
