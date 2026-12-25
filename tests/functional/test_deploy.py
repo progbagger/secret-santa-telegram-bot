@@ -148,7 +148,7 @@ async def server(tmp_path: Path, base_image: str) -> AsyncIterator[Server]:
     proxy = {
         "image": base_image,
         "command": ["python", "-c", "import time; time.sleep(3600)"],
-        "healthcheck": {"disable": True},
+        "healthcheck": {"test": ["CMD", "true"], "interval": "1s", "timeout": "2s"},
     }
     if sys.platform == "linux":
         proxy["extra_hosts"] = ["host.docker.internal:host-gateway"]
