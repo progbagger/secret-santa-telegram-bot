@@ -6,6 +6,7 @@ from aiogram.filters import CommandStart
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 from aiogram.utils.deep_linking import create_start_link
 
+from secret_santa_telegram_bot.handlers.games import WELCOME_TEXT, PendingGameNames, organizer_menu
 from secret_santa_telegram_bot.registration import RegistrationError, ensure_registered
 from secret_santa_telegram_bot.repositories.backend import BackendClient
 
@@ -14,7 +15,9 @@ router = Router()
 
 
 @router.message(CommandStart())
-async def start(message: Message, bot: Bot, backend_client: BackendClient) -> None:
+async def start(
+    message: Message, bot: Bot, backend_client: BackendClient, pending_game_names: PendingGameNames
+) -> None:
     if message.chat.type in {ChatType.GROUP, ChatType.SUPERGROUP}:
         link = await create_start_link(bot, "register")
         keyboard = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть личный чат", url=link)]])
@@ -25,6 +28,7 @@ async def start(message: Message, bot: Bot, backend_client: BackendClient) -> No
     if message.chat.type != ChatType.PRIVATE or user is None or user.is_bot:
         return
 
+    pending_game_names.pop((message.chat.id, user.id), None)
     try:
         await ensure_registered(backend_client, user.id, message.chat.id)
     except RegistrationError as error:
@@ -32,4 +36,4 @@ async def start(message: Message, bot: Bot, backend_client: BackendClient) -> No
         await message.answer("Сейчас не удалось открыть меню. Попробуйте отправить /start ещё раз.")
         return
 
-    await message.answer("Главное меню «Тайного Санты».\nВы зарегистрированы.")
+    await message.answer(WELCOME_TEXT, reply_markup=organizer_menu())
