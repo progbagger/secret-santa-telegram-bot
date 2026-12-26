@@ -11,6 +11,13 @@ from aiogram.filters.callback_data import CallbackData
 from aiogram.types import CallbackQuery, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from secret_santa_telegram_bot import games
+from secret_santa_telegram_bot.handlers.invitations import (
+    InviteToGame,
+    PendingRecipients,
+    cancel_recipient_selection,
+    inbox_button,
+)
+from secret_santa_telegram_bot.registration import RegistrationError, private_user_id_for
 from secret_santa_telegram_bot.repositories.backend import BackendClient
 from secret_santa_telegram_bot.repositories.backend_sdk import GameState
 
@@ -18,8 +25,8 @@ router = Router()
 router.message.filter(F.chat.type == ChatType.PRIVATE, ~F.from_user.is_bot)
 
 WELCOME_TEXT = (
-    "Привет! Я бот «Тайный Санта». Здесь можно создать игру, открыть список своих игр "
-    "и узнать, сколько человек уже участвуют.\n\nВыбери действие:"
+    "Привет! Я бот «Тайный Санта». Здесь можно создать игру, посмотреть её карточку "
+    "и пригласить участников. Полученные приглашения можно принять или отклонить.\n\n"
 )
 NAME_PROMPT = "Ответь на это сообщение названием игры. Чтобы отменить ввод, отправь /cancel."
 GAME_UNAVAILABLE = "Игра недоступна. Открой «Мои игры» ещё раз."
@@ -59,6 +66,7 @@ def organizer_menu() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [InlineKeyboardButton(text="Создать игру", callback_data=GamesMenu(action=MenuAction.CREATE).pack())],
             [InlineKeyboardButton(text="Мои игры", callback_data=GamesMenu(action=MenuAction.LIST).pack())],
+            [inbox_button()],
         ]
     )
 
@@ -71,8 +79,8 @@ async def _organizer_for_action(callback: CallbackQuery) -> tuple[Message, int] 
 
     await callback.answer()
     try:
-        organizer_id = await games.organizer_id_for(callback.from_user.id, message.chat.id)
-    except games.GamesUnavailableError:
+        organizer_id = await private_user_id_for(callback.from_user.id, message.chat.id)
+    except RegistrationError:
         await message.answer(READ_FAILED, reply_markup=organizer_menu())
         return None
     if organizer_id is None:
@@ -118,11 +126,20 @@ async def ask_for_game_name(callback: CallbackQuery, pending_game_names: Pending
 
 
 @router.message(Command("cancel"))
-async def cancel_game_name(message: Message, pending_game_names: PendingGameNames) -> None:
+async def cancel_input(
+    message: Message, pending_game_names: PendingGameNames, pending_recipients: PendingRecipients
+) -> None:
     if message.from_user is None:
         return
-    request = pending_game_names.pop((message.chat.id, message.from_user.id), None)
-    text = "Создание игры отменено." if request else "Сейчас нет незавершённого ввода названия."
+    dialog = (message.chat.id, message.from_user.id)
+    name_request = pending_game_names.pop(dialog, None)
+    recipient_cancelled = await cancel_recipient_selection(message, pending_recipients, dialog)
+    if name_request:
+        text = "Создание игры отменено."
+    elif recipient_cancelled:
+        text = "Выбери действие:"
+    else:
+        text = "Сейчас нет незавершённого ввода названия."
     await message.answer(text, reply_markup=organizer_menu())
 
 
@@ -150,8 +167,8 @@ async def receive_game_name(
     # Забираем запрос до любого I/O: дубликат ответа не должен отправить второй POST.
     pending_game_names.pop(dialog)
     try:
-        organizer_id = await games.organizer_id_for(author.id, message.chat.id)
-    except games.GamesUnavailableError:
+        organizer_id = await private_user_id_for(author.id, message.chat.id)
+    except RegistrationError:
         await message.answer("Не удалось начать создание игры. Попробуй ещё раз.", reply_markup=organizer_menu())
         return
     if organizer_id is None:
@@ -236,7 +253,11 @@ async def show_game_card(callback: CallbackQuery, callback_data: OpenGame, backe
     text = f"Игра «{card.game.name}»\n{GAME_STATES[card.game.state]}\nУчастников: {card.participants_count}"
     if card.organizer_participates:
         text += "\nТы в числе участников."
-    await message.answer(text, reply_markup=organizer_menu())
+    keyboard = organizer_menu()
+    if card.game.state == GameState.REGISTRATION_OPEN:
+        invite = InviteToGame(game_id=card.game.id).pack()
+        keyboard.inline_keyboard.insert(0, [InlineKeyboardButton(text="Пригласить", callback_data=invite)])
+    await message.answer(text, reply_markup=keyboard)
 
 
 @router.callback_query(F.data.startswith(("game-menu:", "game:")))
