@@ -2,12 +2,47 @@ import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Iterator
+from asyncio.subprocess import Process
+from collections.abc import AsyncIterator, Iterator
 from time import monotonic, sleep
 from uuid import uuid4
 
 import pytest
-from psycopg import OperationalError, connect
+from psycopg import AsyncConnection, OperationalError, connect
+
+from tests.functional.bot_support import COMMAND, bot_environment
+from tests.functional.chat_support import ChatServices
+from tests.functional.http_support import run_process, serve_http
+
+
+@pytest.fixture
+async def services() -> AsyncIterator[ChatServices]:
+    fakes = ChatServices()
+    async with serve_http(fakes.handle) as fakes.url:
+        try:
+            yield fakes
+        finally:
+            fakes.updates.put_nowait([])
+
+
+@pytest.fixture
+async def bot(services: ChatServices, postgres_environment: dict[str, str]) -> AsyncIterator[Process]:
+    async with run_process(COMMAND, bot_environment(services.url) | postgres_environment) as process:
+        yield process
+
+
+@pytest.fixture
+async def bot_postgres(postgres_environment: dict[str, str]) -> AsyncIterator[AsyncConnection]:
+    async with await AsyncConnection.connect(
+        host=postgres_environment["POSTGRES_HOST"],
+        port=postgres_environment["POSTGRES_PORT"],
+        dbname=postgres_environment["POSTGRES_DB"],
+        user=postgres_environment["POSTGRES_USER"],
+        password=postgres_environment["POSTGRES_PASSWORD"],
+        autocommit=True,
+    ) as connection:
+        await connection.execute("TRUNCATE telegram_users")
+        yield connection
 
 
 @pytest.fixture(scope="session")
