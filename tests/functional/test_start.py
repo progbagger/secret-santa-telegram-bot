@@ -9,8 +9,8 @@ from tests.functional.chat_support import BACKEND_USER_ID, LOGIN, TELEGRAM_USER_
 from tests.functional.http_support import run_process
 
 MENU = (
-    "Привет! Я бот «Тайный Санта». Здесь можно создать игру, открыть список своих игр "
-    "и узнать, сколько человек уже участвуют.\n\nВыбери действие:"
+    "Привет! Я бот «Тайный Санта». Здесь можно создать игру, посмотреть её карточку "
+    "и пригласить участников. Полученные приглашения можно принять или отклонить.\n\n"
 )
 TRY_AGAIN = "Сейчас не удалось открыть меню. Попробуйте отправить /start ещё раз."
 EXPECTED_LINK = (TELEGRAM_USER_ID, BACKEND_USER_ID, TELEGRAM_USER_ID)
@@ -39,6 +39,7 @@ async def test_first_start_registers_the_user_and_repeated_start_reuses_the_save
     assert first_reply["text"] == second_reply["text"] == MENU
     assert button_data(first_reply, "Создать игру") == button_data(second_reply, "Создать игру")
     assert button_data(first_reply, "Мои игры") == button_data(second_reply, "Мои игры")
+    assert button_data(first_reply, "Приглашения") == button_data(second_reply, "Приглашения")
     assert int(first_reply["chat_id"]) == int(second_reply["chat_id"]) == TELEGRAM_USER_ID
     assert services.registrations == [{"login": LOGIN}]
     assert first_links == await saved_links(bot_postgres) == [EXPECTED_LINK]

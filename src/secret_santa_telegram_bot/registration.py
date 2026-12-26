@@ -17,11 +17,25 @@ class RegistrationError(RuntimeError):
     """The bot could not confirm the user's registration."""
 
 
+def telegram_login(telegram_user_id: int) -> str:
+    return f"telegram:{telegram_user_id}"
+
+
+async def private_user_id_for(telegram_user_id: int, private_chat_id: int) -> int | None:
+    try:
+        link = await telegram_users.get_by_telegram_user_id(telegram_user_id)
+    except SQLAlchemyError:
+        raise RegistrationError("ошибка PostgreSQL") from None
+    if link is None or link.private_chat_id != private_chat_id:
+        return None
+    return link.backend_user_id
+
+
 async def ensure_registered(backend: BackendClient, telegram_user_id: int, private_chat_id: int) -> None:
     try:
         link = await telegram_users.get_by_telegram_user_id(telegram_user_id)
         if link is None:
-            request = UserRegistrationRequest(login=f"telegram:{telegram_user_id}")
+            request = UserRegistrationRequest(login=telegram_login(telegram_user_id))
             user = await backend.call(lambda api: api.register_user(request))
             if user is None or user.login != request.login:
                 raise RegistrationError("неожиданный ответ API бэкенда")

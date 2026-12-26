@@ -1,5 +1,6 @@
 import asyncio
 import json
+from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
@@ -14,13 +15,27 @@ DATE = 1_767_225_600
 TIMESTAMP = "2026-01-01T00:00:00Z"
 
 
-def button_data(reply: dict[str, Any], label: str) -> str:
+def reply_markup(reply: dict[str, Any]) -> dict[str, Any]:
     markup = reply["reply_markup"]
-    if isinstance(markup, str):
-        markup = json.loads(markup)
+    return json.loads(markup) if isinstance(markup, str) else markup
+
+
+def button_data(reply: dict[str, Any], label: str) -> str:
+    markup = reply_markup(reply)
     return next(
         button["callback_data"] for row in markup["inline_keyboard"] for button in row if button["text"] == label
     )
+
+
+@dataclass(slots=True)
+class StoredInvitation:
+    id: str
+    game_id: str
+    login: str
+    state: str = "pending"
+
+    def response(self) -> web.Response:
+        return web.json_response({"id": self.id, "game_id": self.game_id, "state": self.state})
 
 
 class ChatServices:
@@ -38,6 +53,13 @@ class ChatServices:
         self.game_requests: list[tuple[str, str, dict[str, str] | None]] = []
         self.lose_create_response = False
         self.reject_game_name = False
+        self.invitations: dict[str, StoredInvitation] = {}
+        self.invitation_requests: list[tuple[str, str, dict[str, str] | None]] = []
+        self.lose_invitation_create_response = False
+        self.invitation_answer_gate: asyncio.Event | None = None
+        self.invitation_answer_started = asyncio.Event()
+        self.blocked_chats: set[int] = set()
+        self.failed_deliveries: list[int] = []
         self._update_id = 0
         self._bot_message_id = 100
 
@@ -64,6 +86,21 @@ class ChatServices:
         message = self._user_message(self._update_id + 1, text, user_id, "private", user_id, "user")
         if reply_to is not None:
             message["reply_to_message"] = self._bot_message(reply_to, user_id)
+        self.updates.put_nowait([{"update_id": self._next_update_id(), "message": message} for _ in range(deliveries)])
+
+    def share_user(
+        self,
+        request_id: int,
+        recipient_id: int,
+        *,
+        user_id: int = TELEGRAM_USER_ID,
+        chat_type: str = "private",
+        deliveries: int = 1,
+    ) -> None:
+        chat_id = user_id if chat_type == "private" else -100
+        message = self._user_message(self._update_id + 1, "", chat_id, chat_type, user_id, "user")
+        message.pop("text")
+        message["users_shared"] = {"request_id": request_id, "users": [{"user_id": recipient_id}]}
         self.updates.put_nowait([{"update_id": self._next_update_id(), "message": message} for _ in range(deliveries)])
 
     def click(
@@ -129,6 +166,8 @@ class ChatServices:
             case "/api/v1/users":
                 return await self.register(request)
 
+        if request.path.startswith("/api/v1/users/") and "invitations" in request.path.split("/"):
+            return await self.handle_invitations(request)
         if request.path.startswith("/api/v1/users/"):
             return await self.handle_games(request)
 
@@ -142,10 +181,17 @@ class ChatServices:
                 return web.json_response({"ok": True, "result": await self.updates.get()})
             case "sendMessage":
                 params = await self._telegram_params(request)
+                chat_id = int(params["chat_id"])
+                if chat_id in self.blocked_chats:
+                    self.failed_deliveries.append(chat_id)
+                    return web.json_response(
+                        {"ok": False, "error_code": 403, "description": "Forbidden: bot was blocked by the user"},
+                        status=403,
+                    )
                 self._bot_message_id += 1
                 params["message_id"] = self._bot_message_id
                 await self.replies.put(params)
-                return web.json_response({"ok": True, "result": self._bot_message(params, int(params["chat_id"]))})
+                return web.json_response({"ok": True, "result": self._bot_message(params, chat_id)})
             case "answerCallbackQuery":
                 await self.callback_answers.put(await self._telegram_params(request))
                 return web.json_response({"ok": True, "result": True})
@@ -213,3 +259,76 @@ class ChatServices:
             if tail == [game["id"], "participants"]:
                 return web.json_response([{"user_id": user_id} for user_id in self.participants.get(game["id"], [])])
         return web.json_response({"detail": "Game or organizer not found"}, status=404)
+
+    async def handle_invitations(self, request: web.Request) -> web.Response:
+        assert request.headers.get("Authorization") == "Bearer service-token"
+        actor_id, scope, *tail = request.path.removeprefix("/api/v1/users/").split("/")
+        body = await request.json() if request.can_read_body else None
+        self.invitation_requests.append((request.method, request.path, body))
+        if scope == "games":
+            assert request.method == "POST" and body is not None
+            game_id, resource = tail
+            assert resource == "invitations"
+            return self.create_invitation(request, int(actor_id), game_id, body["login"])
+
+        assert scope == "invitations"
+        login = next((login for login, user_id in self.users.items() if user_id == int(actor_id)), None)
+        if login is None:
+            return web.json_response({"detail": "User not found"}, status=404)
+        if not tail:
+            assert request.method == "GET"
+            return web.json_response(
+                [
+                    {"id": invitation.id, "game_id": invitation.game_id, "game_name": game["name"]}
+                    for invitation in self.invitations.values()
+                    if invitation.login == login
+                    and invitation.state == "pending"
+                    and (game := self.games.get(invitation.game_id)) is not None
+                    and game["state"] == "registration_open"
+                ]
+            )
+
+        assert request.method == "POST" and body is None
+        invitation_id, operation = tail
+        invitation = self.invitations.get(invitation_id)
+        if invitation is None or invitation.login != login or invitation.game_id not in self.games:
+            return web.json_response({"detail": "Invitation not found"}, status=404)
+        self.invitation_answer_started.set()
+        if self.invitation_answer_gate is not None:
+            await self.invitation_answer_gate.wait()
+        return self.answer_invitation(invitation, int(actor_id), operation)
+
+    def create_invitation(self, request: web.Request, organizer_id: int, game_id: str, login: str) -> web.Response:
+        game = self.games.get(game_id)
+        if game is None or game["organizer_user_id"] != organizer_id:
+            return web.json_response({"detail": "Game or organizer not found"}, status=404)
+        for invitation in self.invitations.values():
+            if (invitation.game_id, invitation.login, invitation.state) == (game_id, login, "pending"):
+                return invitation.response()
+        if game["state"] != "registration_open":
+            return web.json_response({"detail": "Game state does not allow this operation"}, status=409)
+
+        invitation_id = str(UUID(int=len(self.invitations) + 1))
+        invitation = StoredInvitation(invitation_id, game_id, login)
+        self.invitations[invitation_id] = invitation
+        if self.lose_invitation_create_response:
+            assert request.transport is not None
+            request.transport.close()
+        response = invitation.response()
+        response.set_status(201)
+        return response
+
+    def answer_invitation(self, invitation: StoredInvitation, user_id: int, operation: str) -> web.Response:
+        desired = {"accept": "accepted", "decline": "declined"}[operation]
+        if invitation.state == desired:
+            return invitation.response()
+        if invitation.state != "pending":
+            return web.json_response({"detail": "Invitation state does not allow this operation"}, status=409)
+        if desired == "accepted":
+            if self.games[invitation.game_id]["state"] != "registration_open":
+                return web.json_response({"detail": "Game state does not allow this operation"}, status=409)
+            members = self.participants.setdefault(invitation.game_id, [])
+            if user_id not in members:
+                members.append(user_id)
+        invitation.state = desired
+        return invitation.response()
