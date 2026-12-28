@@ -2,6 +2,7 @@ import asyncio
 from dataclasses import dataclass
 from enum import StrEnum
 from uuid import UUID
+from weakref import WeakValueDictionary
 
 from aiogram import F, Router
 from aiogram.enums import ChatType
@@ -11,6 +12,7 @@ from aiogram.filters.callback_data import CallbackData
 from aiogram.types import CallbackQuery, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from secret_santa_telegram_bot import games
+from secret_santa_telegram_bot.games import GameAction, GameActionStatus
 from secret_santa_telegram_bot.handlers.invitations import (
     InviteToGame,
     PendingRecipients,
@@ -25,8 +27,8 @@ router = Router()
 router.message.filter(F.chat.type == ChatType.PRIVATE, ~F.from_user.is_bot)
 
 WELCOME_TEXT = (
-    "Привет! Я бот «Тайный Санта». Здесь можно создать игру, посмотреть её карточку "
-    "и пригласить участников. Полученные приглашения можно принять или отклонить.\n\n"
+    "Привет! Я бот «Тайный Санта». Здесь можно создать игру, пригласить участников, "
+    "управлять набором и провести жеребьёвку. Полученные приглашения можно принять или отклонить.\n\n"
 )
 NAME_PROMPT = "Ответь на это сообщение названием игры. Чтобы отменить ввод, отправь /cancel."
 GAME_UNAVAILABLE = "Игра недоступна. Открой «Мои игры» ещё раз."
@@ -37,6 +39,22 @@ GAME_STATES = {
     GameState.REGISTRATION_CLOSED: "Набор закрыт",
     GameState.DRAWN: "Жеребьёвка проведена",
 }
+GAME_ACTION_LABELS = {
+    GameAction.JOIN: "Участвовать",
+    GameAction.CLOSE: "Закрыть набор",
+    GameAction.REOPEN: "Открыть набор снова",
+    GameAction.DRAW: "Провести жеребьёвку",
+}
+GAME_ACTION_FEEDBACK = {
+    GameActionStatus.APPLIED: "",
+    GameActionStatus.STALE: "Кнопка устарела. Используй кнопки на актуальной карточке.",
+    GameActionStatus.CONFLICT: "Действие недоступно в текущем состоянии игры.",
+    GameActionStatus.NOT_ENOUGH_PARTICIPANTS: "Для жеребьёвки нужны как минимум два участника.",
+    GameActionStatus.ALREADY_DRAWN: "Жеребьёвка уже проведена.",
+    GameActionStatus.UNCONFIRMED: "Не удалось подтвердить действие.",
+}
+# An idle game does not need to keep a lock in memory.
+_game_locks: WeakValueDictionary[tuple[int, UUID], asyncio.Lock] = WeakValueDictionary()
 
 
 class MenuAction(StrEnum):
@@ -51,6 +69,12 @@ class GamesMenu(CallbackData, prefix="game-menu"):
 
 class OpenGame(CallbackData, prefix="game"):
     game_id: UUID
+
+
+class ChangeGame(CallbackData, prefix="g-act"):
+    game_id: UUID
+    action: GameAction
+    version: int
 
 
 @dataclass(slots=True)
@@ -241,25 +265,95 @@ async def show_game_card(callback: CallbackQuery, callback_data: OpenGame, backe
     if organizer is None:
         return
     message, organizer_id = organizer
+    game_id = callback_data.game_id
+    async with _game_locks.setdefault((organizer_id, game_id), asyncio.Lock()):
+        await _show_game_card(message, backend_client, organizer_id, game_id)
+
+
+async def _show_game_card(message: Message, backend: BackendClient, organizer_id: int, game_id: UUID) -> None:
     try:
-        card = await games.get_game_card(backend_client, organizer_id, callback_data.game_id)
+        card = await games.get_game_card(backend, organizer_id, game_id)
     except games.GameNotAvailableError:
         await message.answer(GAME_UNAVAILABLE, reply_markup=organizer_menu())
-        return
     except games.GameRequestRejectedError, games.GamesUnavailableError:
         await message.answer(READ_FAILED, reply_markup=organizer_menu())
-        return
+    else:
+        await _send_game_card(message, card)
 
-    text = f"Игра «{card.game.name}»\n{GAME_STATES[card.game.state]}\nУчастников: {card.participants_count}"
-    if card.organizer_participates:
-        text += "\nТы в числе участников."
-    keyboard = organizer_menu()
-    if card.game.state == GameState.REGISTRATION_OPEN:
-        invite = InviteToGame(game_id=card.game.id).pack()
-        keyboard.inline_keyboard.insert(0, [InlineKeyboardButton(text="Пригласить", callback_data=invite)])
+
+@router.callback_query(ChangeGame.filter())
+async def change_game(callback: CallbackQuery, callback_data: ChangeGame, backend_client: BackendClient) -> None:
+    organizer = await _organizer_for_action(callback)
+    if organizer is None:
+        return
+    message, organizer_id = organizer
+    game_id = callback_data.game_id
+
+    async with _game_locks.setdefault((organizer_id, game_id), asyncio.Lock()):
+        try:
+            result = await games.apply_game_action(
+                backend_client, organizer_id, game_id, callback_data.action, callback_data.version
+            )
+        except games.GameNotAvailableError:
+            await message.answer(GAME_UNAVAILABLE, reply_markup=organizer_menu())
+            return
+        except games.GameRequestRejectedError, games.GamesUnavailableError:
+            await _send_card_retry(message, game_id)
+            return
+
+        feedback = GAME_ACTION_FEEDBACK[result.status]
+        if result.card is None:
+            await _send_card_retry(message, game_id, feedback)
+            return
+        if (
+            result.status == GameActionStatus.CONFLICT
+            and callback_data.action == GameAction.DRAW
+            and result.card.game.state == GameState.REGISTRATION_OPEN
+        ):
+            feedback = "Чтобы провести жеребьёвку, сначала закрой набор."
+        await _send_game_card(message, result.card, feedback)
+
+
+async def _send_card_retry(message: Message, game_id: UUID, feedback: str = "") -> None:
+    button = InlineKeyboardButton(text="Открыть карточку", callback_data=OpenGame(game_id=game_id).pack())
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[button]])
+    text = f"{feedback}\n\n{READ_FAILED}" if feedback else READ_FAILED
     await message.answer(text, reply_markup=keyboard)
 
 
-@router.callback_query(F.data.startswith(("game-menu:", "game:")))
+async def _send_game_card(message: Message, card: games.GameCard, feedback: str = "") -> None:
+    text = f"Игра «{card.game.name}»\n{GAME_STATES[card.game.state]}\nУчастников: {card.participants_count}"
+    if card.organizer_participates:
+        text += "\nТы в числе участников."
+    if feedback:
+        text = f"{feedback}\n\n{text}"
+
+    rows = []
+    actions = []
+    if card.game.state == GameState.REGISTRATION_OPEN:
+        invite = InviteToGame(game_id=card.game.id).pack()
+        rows.append([InlineKeyboardButton(text="Пригласить", callback_data=invite)])
+        if not card.organizer_participates:
+            actions.append(GameAction.JOIN)
+        actions.append(GameAction.CLOSE)
+    elif card.game.state == GameState.REGISTRATION_CLOSED:
+        actions.extend((GameAction.REOPEN, GameAction.DRAW))
+
+    version = games.game_version(card.game)
+    rows.extend(
+        [
+            InlineKeyboardButton(
+                text=GAME_ACTION_LABELS[action],
+                callback_data=ChangeGame(game_id=card.game.id, action=action, version=version).pack(),
+            )
+        ]
+        for action in actions
+    )
+    rows.extend(organizer_menu().inline_keyboard)
+    keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
+    await message.answer(text, reply_markup=keyboard)
+
+
+@router.callback_query(F.data.startswith(("game-menu:", "game:", "g-act:")))
 async def stale_game_action(callback: CallbackQuery) -> None:
     await callback.answer("Кнопка устарела. Открой меню через /start.", show_alert=True)

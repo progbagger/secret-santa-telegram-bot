@@ -9,8 +9,8 @@ from tests.functional.chat_support import BACKEND_USER_ID, LOGIN, TELEGRAM_USER_
 from tests.functional.http_support import run_process
 
 MENU = (
-    "Привет! Я бот «Тайный Санта». Здесь можно создать игру, посмотреть её карточку "
-    "и пригласить участников. Полученные приглашения можно принять или отклонить.\n\n"
+    "Привет! Я бот «Тайный Санта». Здесь можно создать игру, пригласить участников, "
+    "управлять набором и провести жеребьёвку. Полученные приглашения можно принять или отклонить.\n\n"
 )
 TRY_AGAIN = "Сейчас не удалось открыть меню. Попробуйте отправить /start ещё раз."
 EXPECTED_LINK = (TELEGRAM_USER_ID, BACKEND_USER_ID, TELEGRAM_USER_ID)

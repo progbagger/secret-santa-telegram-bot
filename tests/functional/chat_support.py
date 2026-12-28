@@ -1,6 +1,7 @@
 import asyncio
 import json
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -53,6 +54,12 @@ class ChatServices:
         self.game_requests: list[tuple[str, str, dict[str, str] | None]] = []
         self.lose_create_response = False
         self.reject_game_name = False
+        self.game_draws: dict[str, list[tuple[int, int]]] = {}
+        self.game_change_gate: asyncio.Event | None = None
+        self.game_change_started = asyncio.Event()
+        self.lose_game_change_response = False
+        self.fail_game_refresh = False
+        self.game_card_unavailable = False
         self.invitations: dict[str, StoredInvitation] = {}
         self.invitation_requests: list[tuple[str, str, dict[str, str] | None]] = []
         self.lose_invitation_create_response = False
@@ -235,15 +242,22 @@ class ChatServices:
         }
         return game_id
 
+    def set_game_state(self, game_id: str, state: str) -> None:
+        game = self.games[game_id]
+        if game["state"] != state:
+            game["state"] = state
+            updated_at = datetime.fromisoformat(game["updated_at"]) + timedelta(microseconds=1)
+            game["updated_at"] = updated_at.isoformat()
+
     async def handle_games(self, request: web.Request) -> web.Response:
         assert request.headers.get("Authorization") == "Bearer service-token"
         organizer_id, scope, *tail = request.path.removeprefix("/api/v1/users/").split("/")
         assert scope == "games"
-        body = await request.json() if request.method == "POST" else None
+        body = await request.json() if request.can_read_body else None
         self.game_requests.append((request.method, request.path, body))
         own_games = [game for game in self.games.values() if game["organizer_user_id"] == int(organizer_id)]
-        if body is not None:
-            assert not tail
+        if request.method == "POST" and not tail:
+            assert body is not None
             if self.reject_game_name:
                 return web.json_response({"detail": []}, status=422)
             game_id = self.add_game(int(organizer_id), body["name"])
@@ -255,10 +269,59 @@ class ChatServices:
             return web.json_response(own_games)
         for game in own_games:
             if tail == [game["id"]]:
+                if self.game_card_unavailable:
+                    return web.json_response({"detail": "Service unavailable"}, status=503)
                 return web.json_response(game)
             if tail == [game["id"], "participants"]:
                 return web.json_response([{"user_id": user_id} for user_id in self.participants.get(game["id"], [])])
+            if tail[0] == game["id"] and request.method in {"POST", "PUT"}:
+                assert body is None
+                return await self.change_game(request, game["id"], tail[1:])
         return web.json_response({"detail": "Game or organizer not found"}, status=404)
+
+    async def change_game(self, request: web.Request, game_id: str, action: list[str]) -> web.Response:
+        self.game_change_started.set()
+        if self.game_change_gate is not None:
+            await self.game_change_gate.wait()
+
+        game = self.games[game_id]
+        state = game["state"]
+        conflict = {"detail": "Game state does not allow this operation"}
+        if action[0] == "participants":
+            assert request.method == "PUT"
+            if state != "registration_open":
+                return web.json_response(conflict, status=409)
+            user_id = int(action[1])
+            if user_id not in self.users.values():
+                return web.json_response({"detail": "User not found"}, status=404)
+            members = self.participants.setdefault(game_id, [])
+            if user_id not in members:
+                members.append(user_id)
+            response = web.Response(status=204)
+        else:
+            assert request.method == "POST"
+            if action == ["draw"]:
+                if state == "registration_open":
+                    return web.json_response(conflict, status=409)
+                if state == "registration_closed":
+                    members = self.participants.get(game_id, [])
+                    if len(members) < 2:
+                        return web.json_response({"detail": "At least two participants are required"}, status=409)
+                    self.game_draws[game_id] = list(zip(members, members[1:] + members[:1], strict=True))
+                    self.set_game_state(game_id, "drawn")
+            else:
+                assert action in (["registration", "close"], ["registration", "reopen"])
+                if state == "drawn":
+                    return web.json_response(conflict, status=409)
+                target = "registration_closed" if action[1] == "close" else "registration_open"
+                self.set_game_state(game_id, target)
+            response = web.json_response(game)
+
+        if self.lose_game_change_response:
+            assert request.transport is not None
+            request.transport.close()
+        self.game_card_unavailable = self.fail_game_refresh
+        return response
 
     async def handle_invitations(self, request: web.Request) -> web.Response:
         assert request.headers.get("Authorization") == "Bearer service-token"
