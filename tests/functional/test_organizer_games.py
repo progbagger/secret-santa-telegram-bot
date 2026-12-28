@@ -6,10 +6,12 @@ from typing import Any
 import pytest
 
 from tests.functional.bot_support import CLIENT_SECRET, TELEGRAM_TOKEN
-from tests.functional.chat_support import BACKEND_USER_ID, TELEGRAM_USER_ID, ChatServices, button_data
+from tests.functional.chat_support import BACKEND_USER_ID, TELEGRAM_USER_ID, ChatServices, button_data, reply_markup
 
 pytestmark = pytest.mark.usefixtures("bot", "bot_postgres")
 GAMES_PATH = f"/api/v1/users/{BACKEND_USER_ID}/games"
+GAME_NAME = "Зимний обмен"
+MANAGEMENT_BUTTONS = {"Пригласить", "Участвовать", "Закрыть набор", "Открыть набор снова", "Провести жеребьёвку"}
 
 
 async def open_menu(services: ChatServices, *, user_id: int = TELEGRAM_USER_ID) -> dict[str, Any]:
@@ -20,6 +22,30 @@ async def open_menu(services: ChatServices, *, user_id: int = TELEGRAM_USER_ID) 
 async def request_game_name(services: ChatServices) -> dict[str, Any]:
     services.click(await open_menu(services), "Создать игру")
     return await services.next_reply()
+
+
+async def click_and_read(
+    services: ChatServices, message: dict[str, Any], label: str, *, user_id: int = TELEGRAM_USER_ID
+) -> dict[str, Any]:
+    services.click(message, label, chat_id=user_id, user_id=user_id)
+    await services.next_callback_answer()
+    return await services.next_reply()
+
+
+async def open_game_for_management(services: ChatServices) -> tuple[str, dict[str, Any]]:
+    menu = await open_menu(services)
+    game_id = services.add_game(BACKEND_USER_ID, GAME_NAME)
+    listing = await click_and_read(services, menu, "Мои игры")
+    return game_id, await click_and_read(services, listing, GAME_NAME)
+
+
+def management_buttons(reply: dict[str, Any]) -> set[str]:
+    return {
+        button["text"]
+        for row in reply_markup(reply)["inline_keyboard"]
+        for button in row
+        if button["text"] in MANAGEMENT_BUTTONS
+    }
 
 
 async def test_organizer_creates_game_and_reads_fresh_card_when_reopening_it(services: ChatServices) -> None:
@@ -220,3 +246,171 @@ async def test_an_organizer_button_in_a_group_does_not_request_games(services: C
     # assert
     assert answer["text"] == "Открой личный чат с ботом и отправь /start."
     assert not services.game_requests
+
+
+async def test_organizer_can_join_close_and_reopen_registration(services: ChatServices) -> None:
+    # arrange
+    game_id, card = await open_game_for_management(services)
+
+    # act
+    joined = await click_and_read(services, card, "Участвовать")
+    joined_again = await click_and_read(services, card, "Участвовать")
+    closed = await click_and_read(services, joined, "Закрыть набор")
+    closed_again = await click_and_read(services, joined, "Закрыть набор")
+    reopened = await click_and_read(services, closed, "Открыть набор снова")
+    stale_draw = await click_and_read(services, closed, "Провести жеребьёвку")
+
+    # assert
+    assert management_buttons(card) == {"Пригласить", "Участвовать", "Закрыть набор"}
+    assert management_buttons(joined) == management_buttons(reopened) == {"Пригласить", "Закрыть набор"}
+    assert management_buttons(closed) == {"Открыть набор снова", "Провести жеребьёвку"}
+    assert joined["text"] == joined_again["text"] == reopened["text"]
+    assert joined["text"].endswith("Участников: 1\nТы в числе участников.")
+    assert "Набор закрыт" in closed["text"]
+    assert "Кнопка устарела" in closed_again["text"]
+    assert "Кнопка устарела" in stale_draw["text"]
+    assert "Набор открыт" in stale_draw["text"]
+    assert services.participants[game_id] == [BACKEND_USER_ID]
+    assert services.games[game_id]["state"] == "registration_open"
+    assert not services.game_draws
+    path = f"{GAMES_PATH}/{game_id}"
+    assert [request for request in services.game_requests if request[0] != "GET"] == [
+        ("PUT", f"{path}/participants/{BACKEND_USER_ID}", None),
+        ("PUT", f"{path}/participants/{BACKEND_USER_ID}", None),
+        ("POST", f"{path}/registration/close", None),
+        ("POST", f"{path}/registration/reopen", None),
+    ]
+
+
+async def test_concurrent_draw_clicks_leave_only_the_public_game_card(services: ChatServices) -> None:
+    # arrange
+    game_id, card = await open_game_for_management(services)
+    await open_menu(services, user_id=TELEGRAM_USER_ID + 1)
+    services.participants[game_id] = [BACKEND_USER_ID, BACKEND_USER_ID + 1]
+    closed = await click_and_read(services, card, "Закрыть набор")
+
+    # act
+    services.click(closed, "Провести жеребьёвку")
+    services.click(closed, "Провести жеребьёвку")
+    await services.next_callback_answer()
+    await services.next_callback_answer()
+    completed, repeated = await services.next_reply(), await services.next_reply()
+    old_reopen = await click_and_read(services, closed, "Открыть набор снова")
+
+    # assert
+    assert completed["text"] == f"Игра «{GAME_NAME}»\nЖеребьёвка проведена\nУчастников: 2\nТы в числе участников."
+    assert repeated["text"] == f"Жеребьёвка уже проведена.\n\n{completed['text']}"
+    assert old_reopen["text"].endswith(completed["text"])
+    assert int(completed["chat_id"]) == int(repeated["chat_id"]) == TELEGRAM_USER_ID
+    assert management_buttons(completed) == management_buttons(repeated) == management_buttons(old_reopen) == set()
+    assert services.game_draws[game_id] == [
+        (BACKEND_USER_ID, BACKEND_USER_ID + 1),
+        (BACKEND_USER_ID + 1, BACKEND_USER_ID),
+    ]
+    assert services.games[game_id]["state"] == "drawn"
+    assert services.game_requests.count(("POST", f"{GAMES_PATH}/{game_id}/draw", None)) == 1
+    assert all(not path.endswith("/draw-result") for _, path, _ in services.game_requests)
+
+
+@pytest.mark.parametrize("participant_count", [0, 1])
+async def test_draw_with_fewer_than_two_participants_keeps_registration_closed(
+    services: ChatServices, participant_count: int
+) -> None:
+    # arrange
+    game_id, card = await open_game_for_management(services)
+    services.participants[game_id] = [BACKEND_USER_ID] if participant_count else []
+    closed = await click_and_read(services, card, "Закрыть набор")
+
+    # act
+    rejected = await click_and_read(services, closed, "Провести жеребьёвку")
+
+    # assert
+    assert rejected["text"].startswith("Для жеребьёвки нужны как минимум два участника.")
+    assert "Набор закрыт" in rejected["text"]
+    assert f"Участников: {participant_count}" in rejected["text"]
+    assert "Жеребьёвка проведена" not in rejected["text"]
+    assert management_buttons(rejected) == management_buttons(closed)
+    assert services.games[game_id]["state"] == "registration_closed"
+    assert not services.game_draws
+
+
+async def test_draw_rejected_after_external_reopening_shows_fresh_card(services: ChatServices) -> None:
+    # arrange
+    game_id, card = await open_game_for_management(services)
+    services.participants[game_id] = [BACKEND_USER_ID, BACKEND_USER_ID + 1]
+    closed = await click_and_read(services, card, "Закрыть набор")
+    gate = services.game_change_gate = asyncio.Event()
+    services.game_change_started.clear()
+
+    # act
+    services.click(closed, "Провести жеребьёвку")
+    try:
+        await asyncio.wait_for(services.game_change_started.wait(), timeout=10)
+        services.set_game_state(game_id, "registration_open")
+        services.participants[game_id].pop()
+    finally:
+        gate.set()
+    rejected = await services.next_reply()
+
+    # assert
+    assert "Чтобы провести жеребьёвку, сначала закрой набор." in rejected["text"]
+    assert "Набор открыт\nУчастников: 1" in rejected["text"]
+    assert "Жеребьёвка проведена" not in rejected["text"]
+    assert management_buttons(rejected) == {"Пригласить", "Закрыть набор"}
+    assert services.game_requests[-3:] == [
+        ("POST", f"{GAMES_PATH}/{game_id}/draw", None),
+        ("GET", f"{GAMES_PATH}/{game_id}", None),
+        ("GET", f"{GAMES_PATH}/{game_id}/participants", None),
+    ]
+    assert not services.game_draws
+
+
+@pytest.mark.parametrize("foreign", [True, False], ids=["foreign", "deleted"])
+async def test_management_button_for_inaccessible_game_does_not_change_it(
+    services: ChatServices, foreign: bool
+) -> None:
+    # arrange
+    game_id, card = await open_game_for_management(services)
+    actor = TELEGRAM_USER_ID
+    if foreign:
+        actor += 1
+        await open_menu(services, user_id=actor)
+    else:
+        del services.games[game_id]
+
+    # act
+    services.click(card, "Закрыть набор", chat_id=-100)
+    group = await services.next_callback_answer()
+    rejected = await click_and_read(services, card, "Закрыть набор", user_id=actor)
+
+    # assert
+    assert group["text"] == "Открой личный чат с ботом и отправь /start."
+    assert rejected["text"] == "Игра недоступна. Открой «Мои игры» ещё раз."
+    assert all(method == "GET" for method, _, _ in services.game_requests)
+    if foreign:
+        assert services.games[game_id]["state"] == "registration_open"
+        assert services.game_requests[-1][1] == f"/api/v1/users/{BACKEND_USER_ID + 1}/games/{game_id}"
+
+
+@pytest.mark.parametrize("failed_refresh", [False, True], ids=["fresh-card", "retry-card"])
+async def test_lost_management_response_does_not_repeat_the_request(
+    services: ChatServices, failed_refresh: bool
+) -> None:
+    # arrange
+    game_id, card = await open_game_for_management(services)
+    services.lose_game_change_response = True
+    services.fail_game_refresh = failed_refresh
+
+    # act
+    uncertain = await click_and_read(services, card, "Закрыть набор")
+    if failed_refresh:
+        services.game_card_unavailable = False
+        refreshed = await click_and_read(services, uncertain, "Открыть карточку")
+    else:
+        refreshed = uncertain
+
+    # assert
+    assert uncertain["text"].startswith("Не удалось подтвердить действие.")
+    assert "Набор закрыт" in refreshed["text"]
+    assert management_buttons(refreshed) == {"Открыть набор снова", "Провести жеребьёвку"}
+    assert services.game_requests.count(("POST", f"{GAMES_PATH}/{game_id}/registration/close", None)) == 1
