@@ -18,7 +18,8 @@ from tests.functional.http_support import run_process, serve_http
 @pytest.fixture
 async def services() -> AsyncIterator[ChatServices]:
     fakes = ChatServices()
-    async with serve_http(fakes.handle) as fakes.url:
+    # A disconnected long poll must not take updates intended for the next process.
+    async with serve_http(fakes.handle, handler_cancellation=True) as fakes.url:
         try:
             yield fakes
         finally:

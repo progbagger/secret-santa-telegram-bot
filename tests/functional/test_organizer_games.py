@@ -6,7 +6,15 @@ from typing import Any
 import pytest
 
 from tests.functional.bot_support import CLIENT_SECRET, TELEGRAM_TOKEN
-from tests.functional.chat_support import BACKEND_USER_ID, TELEGRAM_USER_ID, ChatServices, button_data, reply_markup
+from tests.functional.chat_support import (
+    BACKEND_USER_ID,
+    TELEGRAM_USER_ID,
+    ChatServices,
+    button_data,
+    click_and_read,
+    open_menu,
+    reply_markup,
+)
 
 pytestmark = pytest.mark.usefixtures("bot", "bot_postgres")
 GAMES_PATH = f"/api/v1/users/{BACKEND_USER_ID}/games"
@@ -14,21 +22,8 @@ GAME_NAME = "Зимний обмен"
 MANAGEMENT_BUTTONS = {"Пригласить", "Участвовать", "Закрыть набор", "Открыть набор снова", "Провести жеребьёвку"}
 
 
-async def open_menu(services: ChatServices, *, user_id: int = TELEGRAM_USER_ID) -> dict[str, Any]:
-    services.send_start(user_id=user_id, chat_id=user_id)
-    return await services.next_reply()
-
-
 async def request_game_name(services: ChatServices) -> dict[str, Any]:
     services.click(await open_menu(services), "Создать игру")
-    return await services.next_reply()
-
-
-async def click_and_read(
-    services: ChatServices, message: dict[str, Any], label: str, *, user_id: int = TELEGRAM_USER_ID
-) -> dict[str, Any]:
-    services.click(message, label, chat_id=user_id, user_id=user_id)
-    await services.next_callback_answer()
     return await services.next_reply()
 
 

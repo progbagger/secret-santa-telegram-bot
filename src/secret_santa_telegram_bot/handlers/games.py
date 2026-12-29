@@ -13,6 +13,7 @@ from aiogram.types import CallbackQuery, ForceReply, InlineKeyboardButton, Inlin
 
 from secret_santa_telegram_bot import games
 from secret_santa_telegram_bot.games import GameAction, GameActionStatus
+from secret_santa_telegram_bot.handlers.draw_results import draw_result_button
 from secret_santa_telegram_bot.handlers.invitations import (
     InviteToGame,
     PendingRecipients,
@@ -28,7 +29,8 @@ router.message.filter(F.chat.type == ChatType.PRIVATE, ~F.from_user.is_bot)
 
 WELCOME_TEXT = (
     "Привет! Я бот «Тайный Санта». Здесь можно создать игру, пригласить участников, "
-    "управлять набором и провести жеребьёвку. Полученные приглашения можно принять или отклонить.\n\n"
+    "управлять набором и провести жеребьёвку. Полученные приглашения можно принять или отклонить. "
+    "После жеребьёвки каждый участник может узнать в личке, кому он дарит.\n\n"
 )
 NAME_PROMPT = "Ответь на это сообщение названием игры. Чтобы отменить ввод, отправь /cancel."
 GAME_UNAVAILABLE = "Игра недоступна. Открой «Мои игры» ещё раз."
@@ -267,10 +269,12 @@ async def show_game_card(callback: CallbackQuery, callback_data: OpenGame, backe
     message, organizer_id = organizer
     game_id = callback_data.game_id
     async with _game_locks.setdefault((organizer_id, game_id), asyncio.Lock()):
-        await _show_game_card(message, backend_client, organizer_id, game_id)
+        await _show_game_card(message, backend_client, organizer_id, game_id, callback.from_user.id)
 
 
-async def _show_game_card(message: Message, backend: BackendClient, organizer_id: int, game_id: UUID) -> None:
+async def _show_game_card(
+    message: Message, backend: BackendClient, organizer_id: int, game_id: UUID, telegram_user_id: int
+) -> None:
     try:
         card = await games.get_game_card(backend, organizer_id, game_id)
     except games.GameNotAvailableError:
@@ -278,7 +282,7 @@ async def _show_game_card(message: Message, backend: BackendClient, organizer_id
     except games.GameRequestRejectedError, games.GamesUnavailableError:
         await message.answer(READ_FAILED, reply_markup=organizer_menu())
     else:
-        await _send_game_card(message, card)
+        await _send_game_card(message, card, telegram_user_id)
 
 
 @router.callback_query(ChangeGame.filter())
@@ -311,7 +315,7 @@ async def change_game(callback: CallbackQuery, callback_data: ChangeGame, backen
             and result.card.game.state == GameState.REGISTRATION_OPEN
         ):
             feedback = "Чтобы провести жеребьёвку, сначала закрой набор."
-        await _send_game_card(message, result.card, feedback)
+        await _send_game_card(message, result.card, callback.from_user.id, feedback)
 
 
 async def _send_card_retry(message: Message, game_id: UUID, feedback: str = "") -> None:
@@ -321,7 +325,7 @@ async def _send_card_retry(message: Message, game_id: UUID, feedback: str = "") 
     await message.answer(text, reply_markup=keyboard)
 
 
-async def _send_game_card(message: Message, card: games.GameCard, feedback: str = "") -> None:
+async def _send_game_card(message: Message, card: games.GameCard, telegram_user_id: int, feedback: str = "") -> None:
     text = f"Игра «{card.game.name}»\n{GAME_STATES[card.game.state]}\nУчастников: {card.participants_count}"
     if card.organizer_participates:
         text += "\nТы в числе участников."
@@ -349,6 +353,8 @@ async def _send_game_card(message: Message, card: games.GameCard, feedback: str 
         ]
         for action in actions
     )
+    if card.organizer_participates:
+        rows.append([draw_result_button(card.game.id, telegram_user_id)])
     rows.extend(organizer_menu().inline_keyboard)
     keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
     await message.answer(text, reply_markup=keyboard)

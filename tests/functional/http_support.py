@@ -11,10 +11,11 @@ async def serve_http(
     handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
     *,
     host: str = "127.0.0.1",
+    handler_cancellation: bool = False,
 ) -> AsyncIterator[str]:
     app = web.Application()
     app.router.add_route("*", "/{path:.*}", handler)
-    runner = web.AppRunner(app, shutdown_timeout=2)
+    runner = web.AppRunner(app, shutdown_timeout=2, handler_cancellation=handler_cancellation)
     await runner.setup()
     try:
         await web.TCPSite(runner, host, 0).start()
