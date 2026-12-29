@@ -45,6 +45,9 @@ class ChatServices:
         self.updates: asyncio.Queue[list[dict[str, object]]] = asyncio.Queue()
         self.replies: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self.callback_answers: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self.messages: dict[tuple[int, int], dict[str, Any]] = {}
+        self.telegram_writes: list[tuple[str, int, int]] = []
+        self.unmodified_edits: asyncio.Queue[int] = asyncio.Queue()
         self.registrations: list[dict[str, str]] = []
         self.users: dict[str, int] = {}
         self.registrations_in_parallel: asyncio.Barrier | None = None
@@ -73,7 +76,7 @@ class ChatServices:
         self.profile_reads: list[int] = []
         self.reject_protected_message: asyncio.Event | None = None
         self._update_id = 0
-        self._bot_message_id = 100
+        self._message_id = 100
 
     def send_start(
         self,
@@ -88,14 +91,14 @@ class ChatServices:
         updates = []
         for _ in range(count):
             update_id = self._next_update_id()
-            message = self._user_message(update_id, text, chat_id, chat_type, user_id, username)
+            message = self._user_message(text, chat_id, chat_type, user_id, username)
             updates.append({"update_id": update_id, "message": message})
         self.updates.put_nowait(updates)
 
     def send_text(
         self, text: str, *, reply_to: dict[str, Any] | None = None, user_id: int = TELEGRAM_USER_ID, deliveries: int = 1
     ) -> None:
-        message = self._user_message(self._update_id + 1, text, user_id, "private", user_id, "user")
+        message = self._user_message(text, user_id, "private", user_id, "user")
         if reply_to is not None:
             message["reply_to_message"] = self._bot_message(reply_to, user_id)
         self.updates.put_nowait([{"update_id": self._next_update_id(), "message": message} for _ in range(deliveries)])
@@ -110,7 +113,7 @@ class ChatServices:
         deliveries: int = 1,
     ) -> None:
         chat_id = user_id if chat_type == "private" else -100
-        message = self._user_message(self._update_id + 1, "", chat_id, chat_type, user_id, "user")
+        message = self._user_message("", chat_id, chat_type, user_id, "user")
         message.pop("text")
         message["users_shared"] = {"request_id": request_id, "users": [{"user_id": recipient_id}]}
         self.updates.put_nowait([{"update_id": self._next_update_id(), "message": message} for _ in range(deliveries)])
@@ -143,12 +146,10 @@ class ChatServices:
         self._update_id += 1
         return self._update_id
 
-    @staticmethod
-    def _user_message(
-        message_id: int, text: str, chat_id: int, chat_type: str, user_id: int, username: str
-    ) -> dict[str, object]:
+    def _user_message(self, text: str, chat_id: int, chat_type: str, user_id: int, username: str) -> dict[str, object]:
+        self._message_id += 1
         return {
-            "message_id": message_id,
+            "message_id": self._message_id,
             "date": DATE,
             "chat": {"id": chat_id, "type": chat_type},
             "from": {"id": user_id, "is_bot": False, "first_name": "User", "username": username},
@@ -157,13 +158,16 @@ class ChatServices:
 
     @staticmethod
     def _bot_message(reply: dict[str, Any], chat_id: int) -> dict[str, object]:
-        return {
+        message = {
             "message_id": reply["message_id"],
             "date": DATE,
             "chat": {"id": chat_id, "type": "supergroup" if chat_id < 0 else "private"},
             "from": {"id": 123456, "is_bot": True, "first_name": "Test", "username": BOT_USERNAME},
             "text": reply["text"],
         }
+        if "reply_markup" in reply and "inline_keyboard" in (markup := reply_markup(reply)):
+            message["reply_markup"] = markup
+        return message
 
     async def next_reply(self) -> dict[str, Any]:
         return await asyncio.wait_for(self.replies.get(), timeout=10)
@@ -209,10 +213,14 @@ class ChatServices:
                         {"ok": False, "error_code": 403, "description": "Forbidden: bot was blocked by the user"},
                         status=403,
                     )
-                self._bot_message_id += 1
-                params["message_id"] = self._bot_message_id
+                self._message_id += 1
+                params["message_id"] = self._message_id
+                self.messages[(chat_id, self._message_id)] = params
+                self.telegram_writes.append((method, chat_id, self._message_id))
                 await self.replies.put(params)
                 return web.json_response({"ok": True, "result": self._bot_message(params, chat_id)})
+            case "editMessageText" | "editMessageReplyMarkup":
+                return await self.edit_message(method, await self._telegram_params(request))
             case "answerCallbackQuery":
                 await self.callback_answers.put(await self._telegram_params(request))
                 return web.json_response({"ok": True, "result": True})
@@ -222,6 +230,28 @@ class ChatServices:
     @staticmethod
     async def _telegram_params(request: web.Request) -> dict[str, Any]:
         return await request.json() if request.content_type == "application/json" else dict(await request.post())
+
+    async def edit_message(self, method: str, params: dict[str, Any]) -> web.Response:
+        chat_id, message_id = int(params["chat_id"]), int(params["message_id"])
+        self.telegram_writes.append((method, chat_id, message_id))
+        old = self.messages.get((chat_id, message_id))
+        if old is None:
+            return web.json_response(
+                {"ok": False, "error_code": 400, "description": "Bad Request: message to edit not found"}, status=400
+            )
+
+        updated = old | params | {"message_id": message_id}
+        if "reply_markup" not in params:
+            updated.pop("reply_markup", None)
+        if updated == old:
+            self.unmodified_edits.put_nowait(message_id)
+            return web.json_response(
+                {"ok": False, "error_code": 400, "description": "Bad Request: message is not modified"}, status=400
+            )
+        self.messages[(chat_id, message_id)] = updated
+        if method == "editMessageText":
+            await self.replies.put(updated)
+        return web.json_response({"ok": True, "result": self._bot_message(updated, chat_id)})
 
     def get_chat(self, chat_id: int) -> web.Response:
         self.profile_reads.append(chat_id)

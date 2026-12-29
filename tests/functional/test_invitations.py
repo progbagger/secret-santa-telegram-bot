@@ -1,6 +1,6 @@
 import asyncio
-import json
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
@@ -9,6 +9,7 @@ from tests.functional.chat_support import (
     BACKEND_USER_ID,
     TELEGRAM_USER_ID,
     ChatServices,
+    StoredInvitation,
     button_data,
     reply_markup,
 )
@@ -71,25 +72,27 @@ async def test_recipient_can_repeat_the_same_response_but_cannot_change_it(
 
     # act
     first = await _click(services, delivered, action, RECIPIENT_ID)
-    repeat = await _click(services, delivered, action, RECIPIENT_ID)
-    changed = await _click(services, delivered, opposite, RECIPIENT_ID)
-    pending_after = await _click(services, menu, "Приглашения", RECIPIENT_ID)
+    services.click(delivered, action, user_id=RECIPIENT_ID, chat_id=RECIPIENT_ID)
+    await services.next_callback_answer()
+    repeated = await asyncio.wait_for(services.unmodified_edits.get(), timeout=10)
+    services.click(delivered, opposite, user_id=RECIPIENT_ID, chat_id=RECIPIENT_ID)
+    changed = await services.next_callback_answer()
+    pending_after = await _click(services, first, "Назад", RECIPIENT_ID)
 
     # assert
     assert int(delivered["chat_id"]) == RECIPIENT_ID
     assert delivered["text"] == "Приглашение в игру «Новый год»."
     assert button_data(pending, "Новый год")
-    assert first["text"] == repeat["text"] == f"{feedback}\n\nУ тебя нет ожидающих приглашений."
+    assert first["text"].endswith(feedback)
+    assert first["message_id"] == repeated == pending_after["message_id"] == delivered["message_id"]
     assert "Изменить ответ нельзя" in changed["text"]
     assert pending_after["text"] == "У тебя нет ожидающих приглашений."
     assert invitation.login == RECIPIENT_LOGIN
     assert invitation.state == state
     assert services.participants.get(game_id, []) == ([BACKEND_USER_ID + 1] if state == "accepted" else [])
     if state == "accepted":
-        reply = first["reply_parameters"]
-        params = json.loads(reply) if isinstance(reply, str) else reply
-        assert params["message_id"] == delivered["message_id"]
-    assert services.invitation_requests[:4] == [
+        assert button_data(first, "Кому я дарю?")
+    assert services.invitation_requests[:3] == [
         (
             "POST",
             f"/api/v1/users/{BACKEND_USER_ID}/games/{game_id}/invitations",
@@ -97,7 +100,6 @@ async def test_recipient_can_repeat_the_same_response_but_cannot_change_it(
         ),
         ("GET", RECIPIENT_PATH, None),
         ("POST", f"{RECIPIENT_PATH}/{invitation.id}/{operation}", None),
-        ("GET", RECIPIENT_PATH, None),
     ]
 
 
@@ -133,7 +135,8 @@ async def test_undelivered_invitation_is_available_from_the_private_inbox(
     assert f"https://t.me/{BOT_USERNAME}?start=register" in organizer_reply["text"]
     assert reply_markup(organizer_reply)["remove_keyboard"]
     assert card["text"] == "Приглашение в игру «Новый год»."
-    assert joined["text"] == "Ты вступил в игру.\n\nУ тебя нет ожидающих приглашений."
+    assert joined["text"].endswith("Ты вступил в игру.")
+    assert inbox["message_id"] == card["message_id"] == joined["message_id"] == menu["message_id"]
     assert services.participants[game_id] == [BACKEND_USER_ID + 1]
 
 
@@ -219,7 +222,8 @@ async def test_foreign_and_group_buttons_cannot_accept_an_invitation(services: C
     group = await services.next_callback_answer()
     after_group = services.invitation_requests[:]
     foreign_inbox = await _click(services, outsider, "Приглашения", outsider_id)
-    foreign_card = await _click(services, delivered, "Вступить", outsider_id)
+    services.send_callback(foreign_inbox, button_data(delivered, "Вступить"), chat_id=outsider_id, user_id=outsider_id)
+    foreign_card = await services.next_callback_answer()
 
     # assert
     assert group["text"] == "Открой личный чат с ботом и отправь /start."
@@ -238,23 +242,25 @@ async def test_closing_registration_during_accept_hides_invitation_until_reopeni
 
     # act
     services.click(delivered, "Вступить", chat_id=RECIPIENT_ID, user_id=RECIPIENT_ID)
-    await services.next_callback_answer()
     try:
         await asyncio.wait_for(services.invitation_answer_started.wait(), timeout=10)
         services.games[game_id]["state"] = "registration_closed"
     finally:
         gate.set()
-    too_late = await services.next_reply()
+    too_late = await services.next_callback_answer()
+    hidden = await _click(services, menu, "Приглашения", RECIPIENT_ID)
     members_while_closed = services.participants.get(game_id, [])[:]
     services.games[game_id]["state"] = "registration_open"
+    menu = await _click(services, hidden, "Назад", RECIPIENT_ID)
     visible_again = await _click(services, menu, "Приглашения", RECIPIENT_ID)
     accepted = await _click(services, delivered, "Вступить", RECIPIENT_ID)
 
     # assert
-    assert too_late["text"] == "Набор закрыт. Сейчас вступить в игру нельзя.\n\nУ тебя нет ожидающих приглашений."
+    assert too_late["text"] == "Набор закрыт. Сейчас вступить в игру нельзя."
+    assert hidden["text"] == "У тебя нет ожидающих приглашений."
     assert members_while_closed == []
     assert button_data(visible_again, "Новый год")
-    assert accepted["text"] == "Ты вступил в игру.\n\nУ тебя нет ожидающих приглашений."
+    assert accepted["text"].endswith("Ты вступил в игру.")
     assert services.participants[game_id] == [BACKEND_USER_ID + 1]
 
 
@@ -270,3 +276,32 @@ async def test_a_delivered_invitation_can_be_declined_with_registration_closed(s
     assert "Приглашение отклонено." in declined["text"]
     assert next(iter(services.invitations.values())).state == "declined"
     assert not services.participants.get(game_id)
+
+
+async def test_invitation_back_clamps_the_page_if_the_inbox_shrinks(services: ChatServices) -> None:
+    # arrange
+    await _start(services)
+    menu = await _start(services, RECIPIENT_ID)
+    for number in range(1, 10):
+        invitation_id = str(uuid4())
+        game_id = services.add_game(BACKEND_USER_ID, f"Игра {number}")
+        services.invitations[invitation_id] = StoredInvitation(invitation_id, game_id, RECIPIENT_LOGIN)
+    first = await _click(services, menu, "Приглашения", RECIPIENT_ID)
+    second = await _click(services, first, ">", RECIPIENT_ID)
+    card = await _click(services, second, "Игра 9", RECIPIENT_ID)
+
+    # act
+    same_page = await _click(services, card, "Назад", RECIPIENT_ID)
+    card = await _click(services, same_page, "Игра 9", RECIPIENT_ID)
+    for invitation in list(services.invitations.values())[5:]:
+        services.set_game_state(invitation.game_id, "registration_closed")
+    remaining = await _click(services, card, "Назад", RECIPIENT_ID)
+    root = await _click(services, remaining, "Назад", RECIPIENT_ID)
+
+    # assert
+    assert same_page["text"] == "Приглашения · 2/2"
+    assert remaining["text"] == "Приглашения"
+    assert len(reply_markup(remaining)["inline_keyboard"]) == 6
+    assert button_data(root, "Приглашения")
+    writes = [(method, mid) for method, chat_id, mid in services.telegram_writes if chat_id == RECIPIENT_ID]
+    assert writes == [("sendMessage", menu["message_id"])] + [("editMessageText", menu["message_id"])] * 7

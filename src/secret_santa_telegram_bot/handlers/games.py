@@ -1,15 +1,14 @@
 import asyncio
 from dataclasses import dataclass
-from enum import StrEnum
+from typing import Self
 from uuid import UUID
 from weakref import WeakValueDictionary
 
 from aiogram import F, Router
 from aiogram.enums import ChatType
-from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
 from aiogram.filters.callback_data import CallbackData
-from aiogram.types import CallbackQuery, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 
 from secret_santa_telegram_bot import games
 from secret_santa_telegram_bot.games import GameAction, GameActionStatus
@@ -18,7 +17,19 @@ from secret_santa_telegram_bot.handlers.invitations import (
     InviteToGame,
     PendingRecipients,
     cancel_recipient_selection,
-    inbox_button,
+)
+from secret_santa_telegram_bot.handlers.menu import (
+    WELCOME_TEXT,
+    GamesMenu,
+    MainMenu,
+    MenuAction,
+    back_markup,
+    back_to,
+    clear_prompt_keyboard,
+    edit_screen,
+    main_menu,
+    page_menu,
+    parent_callback,
 )
 from secret_santa_telegram_bot.registration import RegistrationError, private_user_id_for
 from secret_santa_telegram_bot.repositories.backend import BackendClient
@@ -27,15 +38,9 @@ from secret_santa_telegram_bot.repositories.backend_sdk import GameState
 router = Router()
 router.message.filter(F.chat.type == ChatType.PRIVATE, ~F.from_user.is_bot)
 
-WELCOME_TEXT = (
-    "Привет! Я бот «Тайный Санта». Здесь можно создать игру, пригласить участников, "
-    "управлять набором и провести жеребьёвку. Полученные приглашения можно принять или отклонить. "
-    "После жеребьёвки каждый участник может узнать в личке, кому он дарит.\n\n"
-)
-NAME_PROMPT = "Ответь на это сообщение названием игры. Чтобы отменить ввод, отправь /cancel."
+NAME_PROMPT = "Отправь название игры. Чтобы отменить ввод, нажми «Назад» или отправь /cancel."
 GAME_UNAVAILABLE = "Игра недоступна. Открой «Мои игры» ещё раз."
 READ_FAILED = "Сейчас не удалось загрузить данные. Попробуй ещё раз."
-GAMES_PER_PAGE = 10
 GAME_STATES = {
     GameState.REGISTRATION_OPEN: "Набор открыт",
     GameState.REGISTRATION_CLOSED: "Набор закрыт",
@@ -59,18 +64,14 @@ GAME_ACTION_FEEDBACK = {
 _game_locks: WeakValueDictionary[tuple[int, UUID], asyncio.Lock] = WeakValueDictionary()
 
 
-class MenuAction(StrEnum):
-    CREATE = "create"
-    LIST = "list"
-
-
-class GamesMenu(CallbackData, prefix="game-menu"):
-    action: MenuAction
-    page: int = 0
-
-
 class OpenGame(CallbackData, prefix="game"):
     game_id: UUID
+    page: int = 0
+
+    @classmethod
+    def unpack(cls, value: str) -> Self:
+        # Cards sent before pagination carried only the game UUID.
+        return super().unpack(f"{value}:0" if value.count(":") == 1 else value)
 
 
 class ChangeGame(CallbackData, prefix="g-act"):
@@ -79,22 +80,18 @@ class ChangeGame(CallbackData, prefix="g-act"):
     version: int
 
 
+class CloseNamePrompt(CallbackData, prefix="close-name"):
+    pass
+
+
 @dataclass(slots=True)
 class NameRequest:
-    prompt_message_id: int | None = None
+    prompt_message_id: int
+    opened_at_update_id: int
+    processing: bool = False
 
 
 type PendingGameNames = dict[tuple[int, int], NameRequest]
-
-
-def organizer_menu() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="Создать игру", callback_data=GamesMenu(action=MenuAction.CREATE).pack())],
-            [InlineKeyboardButton(text="Мои игры", callback_data=GamesMenu(action=MenuAction.LIST).pack())],
-            [inbox_button()],
-        ]
-    )
 
 
 async def _organizer_for_action(callback: CallbackQuery) -> tuple[Message, int] | None:
@@ -107,48 +104,61 @@ async def _organizer_for_action(callback: CallbackQuery) -> tuple[Message, int] 
     try:
         organizer_id = await private_user_id_for(callback.from_user.id, message.chat.id)
     except RegistrationError:
-        await message.answer(READ_FAILED, reply_markup=organizer_menu())
+        await edit_screen(message, READ_FAILED, back_markup(MainMenu()))
         return None
     if organizer_id is None:
-        await message.answer("Чтобы открыть меню, отправь /start.")
+        await edit_screen(message, "Чтобы открыть меню, отправь /start.", back_markup(MainMenu()))
         return None
     return message, organizer_id
 
 
-async def _ask_for_name(
-    message: Message,
-    pending_game_names: PendingGameNames,
-    dialog: tuple[int, int],
-    request: NameRequest,
-    feedback: str = "",
-) -> None:
-    request.prompt_message_id = None
-    try:
-        prompt = await message.answer(
-            feedback + NAME_PROMPT,
-            reply_markup=ForceReply(force_reply=True, input_field_placeholder="Название игры"),
-        )
-    except TelegramAPIError, asyncio.CancelledError:
-        if pending_game_names.get(dialog) is request:
-            pending_game_names.pop(dialog)
-        raise
-    request.prompt_message_id = prompt.message_id
+@router.callback_query(MainMenu.filter())
+async def show_main_menu(callback: CallbackQuery) -> None:
+    organizer = await _organizer_for_action(callback)
+    if organizer is not None:
+        message, _ = organizer
+        await edit_screen(message, WELCOME_TEXT, main_menu())
 
 
 @router.callback_query(GamesMenu.filter(F.action == MenuAction.CREATE))
-async def ask_for_game_name(callback: CallbackQuery, pending_game_names: PendingGameNames) -> None:
+async def ask_for_game_name(
+    callback: CallbackQuery, pending_game_names: PendingGameNames, event_update: Update
+) -> None:
     organizer = await _organizer_for_action(callback)
     if organizer is None:
         return
     message, _ = organizer
     dialog = (message.chat.id, callback.from_user.id)
     if dialog in pending_game_names:
-        await message.answer("Ввод названия уже начат. Ответь на запрос названия или отправь /cancel.")
         return
 
-    request = NameRequest()
+    if not message.reply_markup or not any(
+        button.callback_data == callback.data for row in message.reply_markup.inline_keyboard for button in row
+    ):
+        return
+
+    request = NameRequest(message.message_id, event_update.update_id)
     pending_game_names[dialog] = request
-    await _ask_for_name(message, pending_game_names, dialog, request)
+    edited = False
+    try:
+        edited = await edit_screen(message, NAME_PROMPT, back_markup(CloseNamePrompt()))
+    finally:
+        if not edited and pending_game_names.get(dialog) is request:
+            pending_game_names.pop(dialog)
+
+
+@router.callback_query(CloseNamePrompt.filter())
+async def close_game_name_prompt(callback: CallbackQuery, pending_game_names: PendingGameNames) -> None:
+    organizer = await _organizer_for_action(callback)
+    if organizer is None:
+        return
+    message, _ = organizer
+    dialog = (message.chat.id, callback.from_user.id)
+    request = pending_game_names.get(dialog)
+    if request is None or request.prompt_message_id != message.message_id or request.processing:
+        return
+    pending_game_names.pop(dialog)
+    await edit_screen(message, WELCOME_TEXT, main_menu())
 
 
 @router.message(Command("cancel"))
@@ -161,67 +171,78 @@ async def cancel_input(
     name_request = pending_game_names.pop(dialog, None)
     recipient_cancelled = await cancel_recipient_selection(message, pending_recipients, dialog)
     if name_request:
+        await clear_prompt_keyboard(message, name_request.prompt_message_id)
         text = "Создание игры отменено."
     elif recipient_cancelled:
         text = "Выбери действие:"
     else:
         text = "Сейчас нет незавершённого ввода названия."
-    await message.answer(text, reply_markup=organizer_menu())
+    await message.answer(text, reply_markup=main_menu())
 
 
-@router.message(F.reply_to_message)
+@router.message()
 async def receive_game_name(
-    message: Message, backend_client: BackendClient, pending_game_names: PendingGameNames
+    message: Message, backend_client: BackendClient, pending_game_names: PendingGameNames, event_update: Update
 ) -> None:
-    author, replied_to = message.from_user, message.reply_to_message
-    if author is None or replied_to is None:
+    author = message.from_user
+    if author is None or (message.text and message.text.startswith("/")):
         return
     dialog = (message.chat.id, author.id)
     request = pending_game_names.get(dialog)
-    if request is None or request.prompt_message_id != replied_to.message_id:
-        sender = replied_to.from_user
-        if sender and sender.is_bot and replied_to.text and replied_to.text.endswith(NAME_PROMPT):
-            await message.answer("Этот запрос названия уже закрыт.", reply_markup=organizer_menu())
+    if (
+        request is None
+        or request.processing
+        or event_update.update_id <= request.opened_at_update_id
+        or message.message_id <= request.prompt_message_id
+    ):
         return
 
-    name = games.game_name_from_text(message.text)
-    if name is None:
-        feedback = f"Название должно быть текстом от 1 до {games.MAX_GAME_NAME_LENGTH} символов.\n\n"
-        await _ask_for_name(message, pending_game_names, dialog, request, feedback)
-        return
-
-    # Забираем запрос до любого I/O: дубликат ответа не должен отправить второй POST.
-    pending_game_names.pop(dialog)
+    # Claim the input before awaiting I/O so duplicate updates do not repeat it.
+    request.processing = True
     try:
-        organizer_id = await private_user_id_for(author.id, message.chat.id)
+        name = games.game_name_from_text(message.text)
+        if name is None:
+            feedback = f"Название должно быть текстом от 1 до {games.MAX_GAME_NAME_LENGTH} символов.\n\n"
+            prompt = await message.answer(feedback + NAME_PROMPT, reply_markup=back_markup(CloseNamePrompt()))
+            if pending_game_names.get(dialog) is request:
+                old_prompt_id = request.prompt_message_id
+                request.prompt_message_id = prompt.message_id
+                request.processing = False
+                await clear_prompt_keyboard(message, old_prompt_id)
+            return
+
+        text, keyboard = await _create_named_game(backend_client, author.id, message.chat.id, name)
+        if pending_game_names.get(dialog) is request:
+            await message.answer(text, reply_markup=keyboard)
+    finally:
+        if pending_game_names.get(dialog) is request and request.processing:
+            pending_game_names.pop(dialog)
+            await clear_prompt_keyboard(message, request.prompt_message_id)
+
+
+async def _create_named_game(
+    backend: BackendClient, telegram_user_id: int, chat_id: int, name: str
+) -> tuple[str, InlineKeyboardMarkup]:
+    keyboard = main_menu()
+    try:
+        organizer_id = await private_user_id_for(telegram_user_id, chat_id)
     except RegistrationError:
-        await message.answer("Не удалось начать создание игры. Попробуй ещё раз.", reply_markup=organizer_menu())
-        return
+        return "Не удалось начать создание игры. Попробуй ещё раз.", keyboard
     if organizer_id is None:
-        await message.answer("Чтобы создать игру, отправь /start.")
-        return
+        return "Чтобы создать игру, отправь /start.", keyboard
 
     try:
-        game = await games.create_game(backend_client, organizer_id, name)
+        game = await games.create_game(backend, organizer_id, name)
     except games.GameNotAvailableError:
-        await message.answer("Не удалось найти организатора. Открой меню через /start.")
+        return "Не удалось найти организатора. Открой меню через /start.", keyboard
     except games.GameRequestRejectedError:
-        await message.answer("Название не подошло. Попробуй создать игру ещё раз.", reply_markup=organizer_menu())
+        return "Название не подошло. Попробуй создать игру ещё раз.", keyboard
     except games.GamesUnavailableError:
-        await message.answer(
-            "Не удалось подтвердить создание игры. Открой «Мои игры» и проверь, появилась ли она в списке.",
-            reply_markup=organizer_menu(),
-        )
-    else:
-        await message.answer(
-            f"Игра «{game.name}» создана. Набор открыт.",
-            reply_markup=InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [InlineKeyboardButton(text="Открыть карточку", callback_data=OpenGame(game_id=game.id).pack())],
-                    *organizer_menu().inline_keyboard,
-                ]
-            ),
-        )
+        return "Не удалось подтвердить создание игры. Открой «Мои игры» и проверь, появилась ли она в списке.", keyboard
+    keyboard.inline_keyboard.insert(
+        0, [InlineKeyboardButton(text="Открыть карточку", callback_data=OpenGame(game_id=game.id, page=-1).pack())]
+    )
+    return f"Игра «{game.name}» создана. Набор открыт.", keyboard
 
 
 @router.callback_query(GamesMenu.filter(F.action == MenuAction.LIST))
@@ -233,32 +254,27 @@ async def show_games(callback: CallbackQuery, callback_data: GamesMenu, backend_
     try:
         own_games = await games.list_games(backend_client, organizer_id)
     except games.GameNotAvailableError:
-        await message.answer("Не удалось найти организатора. Открой меню через /start.")
+        await edit_screen(message, "Не удалось найти организатора. Открой меню через /start.", back_markup(MainMenu()))
         return
     except games.GameRequestRejectedError, games.GamesUnavailableError:
-        await message.answer(READ_FAILED, reply_markup=organizer_menu())
+        await edit_screen(message, READ_FAILED, back_markup(MainMenu()))
         return
     if not own_games:
-        await message.answer("У тебя пока нет игр. Нажми «Создать игру», чтобы начать.", reply_markup=organizer_menu())
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[main_menu().inline_keyboard[0], [back_to(MainMenu())]])
+        await edit_screen(message, "У тебя пока нет игр. Нажми «Создать игру», чтобы начать.", keyboard)
         return
 
-    pages = (len(own_games) + GAMES_PER_PAGE - 1) // GAMES_PER_PAGE
-    page = min(max(callback_data.page, 0), pages - 1)
-    first = page * GAMES_PER_PAGE
-    rows = [
-        [InlineKeyboardButton(text=game.name, callback_data=OpenGame(game_id=game.id).pack())]
-        for game in own_games[first : first + GAMES_PER_PAGE]
-    ]
-    navigation = [
-        InlineKeyboardButton(text=text, callback_data=GamesMenu(action=MenuAction.LIST, page=target).pack())
-        for text, target in [("← Назад", page - 1), ("Дальше →", page + 1)]
-        if 0 <= target < pages
-    ]
-    if navigation:
-        rows.append(navigation)
-    rows.extend(organizer_menu().inline_keyboard)
-    title = f"Мои игры · {page + 1}/{pages}" if pages > 1 else "Мои игры"
-    await message.answer(title, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    title, keyboard = page_menu(
+        "Мои игры",
+        own_games,
+        callback_data.page,
+        lambda game, page: InlineKeyboardButton(
+            text=game.name, callback_data=OpenGame(game_id=game.id, page=page).pack()
+        ),
+        lambda page: GamesMenu(action=MenuAction.LIST, page=page),
+        MainMenu(),
+    )
+    await edit_screen(message, title, keyboard)
 
 
 @router.callback_query(OpenGame.filter())
@@ -268,21 +284,27 @@ async def show_game_card(callback: CallbackQuery, callback_data: OpenGame, backe
         return
     message, organizer_id = organizer
     game_id = callback_data.game_id
+    parent = MainMenu() if callback_data.page == -1 else GamesMenu(action=MenuAction.LIST, page=callback_data.page)
     async with _game_locks.setdefault((organizer_id, game_id), asyncio.Lock()):
-        await _show_game_card(message, backend_client, organizer_id, game_id, callback.from_user.id)
+        await _show_game_card(message, backend_client, organizer_id, game_id, callback.from_user.id, parent)
 
 
 async def _show_game_card(
-    message: Message, backend: BackendClient, organizer_id: int, game_id: UUID, telegram_user_id: int
+    message: Message,
+    backend: BackendClient,
+    organizer_id: int,
+    game_id: UUID,
+    telegram_user_id: int,
+    parent: GamesMenu | MainMenu,
 ) -> None:
     try:
         card = await games.get_game_card(backend, organizer_id, game_id)
     except games.GameNotAvailableError:
-        await message.answer(GAME_UNAVAILABLE, reply_markup=organizer_menu())
+        await edit_screen(message, GAME_UNAVAILABLE, back_markup(parent))
     except games.GameRequestRejectedError, games.GamesUnavailableError:
-        await message.answer(READ_FAILED, reply_markup=organizer_menu())
+        await _send_card_retry(message, game_id, parent)
     else:
-        await _send_game_card(message, card, telegram_user_id)
+        await _send_game_card(message, card, telegram_user_id, parent)
 
 
 @router.callback_query(ChangeGame.filter())
@@ -292,6 +314,9 @@ async def change_game(callback: CallbackQuery, callback_data: ChangeGame, backen
         return
     message, organizer_id = organizer
     game_id = callback_data.game_id
+    parent = parent_callback(message, GamesMenu) or parent_callback(message, MainMenu)
+    if parent is None:
+        parent = GamesMenu(action=MenuAction.LIST)
 
     async with _game_locks.setdefault((organizer_id, game_id), asyncio.Lock()):
         try:
@@ -299,15 +324,15 @@ async def change_game(callback: CallbackQuery, callback_data: ChangeGame, backen
                 backend_client, organizer_id, game_id, callback_data.action, callback_data.version
             )
         except games.GameNotAvailableError:
-            await message.answer(GAME_UNAVAILABLE, reply_markup=organizer_menu())
+            await edit_screen(message, GAME_UNAVAILABLE, back_markup(parent))
             return
         except games.GameRequestRejectedError, games.GamesUnavailableError:
-            await _send_card_retry(message, game_id)
+            await _send_card_retry(message, game_id, parent)
             return
 
         feedback = GAME_ACTION_FEEDBACK[result.status]
         if result.card is None:
-            await _send_card_retry(message, game_id, feedback)
+            await _send_card_retry(message, game_id, parent, feedback)
             return
         if (
             result.status == GameActionStatus.CONFLICT
@@ -315,17 +340,20 @@ async def change_game(callback: CallbackQuery, callback_data: ChangeGame, backen
             and result.card.game.state == GameState.REGISTRATION_OPEN
         ):
             feedback = "Чтобы провести жеребьёвку, сначала закрой набор."
-        await _send_game_card(message, result.card, callback.from_user.id, feedback)
+        await _send_game_card(message, result.card, callback.from_user.id, parent, feedback)
 
 
-async def _send_card_retry(message: Message, game_id: UUID, feedback: str = "") -> None:
-    button = InlineKeyboardButton(text="Открыть карточку", callback_data=OpenGame(game_id=game_id).pack())
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[[button]])
+async def _send_card_retry(message: Message, game_id: UUID, parent: GamesMenu | MainMenu, feedback: str = "") -> None:
+    page = parent.page if isinstance(parent, GamesMenu) else -1
+    button = InlineKeyboardButton(text="Открыть карточку", callback_data=OpenGame(game_id=game_id, page=page).pack())
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[button], [back_to(parent)]])
     text = f"{feedback}\n\n{READ_FAILED}" if feedback else READ_FAILED
-    await message.answer(text, reply_markup=keyboard)
+    await edit_screen(message, text, keyboard)
 
 
-async def _send_game_card(message: Message, card: games.GameCard, telegram_user_id: int, feedback: str = "") -> None:
+async def _send_game_card(
+    message: Message, card: games.GameCard, telegram_user_id: int, parent: GamesMenu | MainMenu, feedback: str = ""
+) -> None:
     text = f"Игра «{card.game.name}»\n{GAME_STATES[card.game.state]}\nУчастников: {card.participants_count}"
     if card.organizer_participates:
         text += "\nТы в числе участников."
@@ -355,9 +383,9 @@ async def _send_game_card(message: Message, card: games.GameCard, telegram_user_
     )
     if card.organizer_participates:
         rows.append([draw_result_button(card.game.id, telegram_user_id)])
-    rows.extend(organizer_menu().inline_keyboard)
+    rows.append([back_to(parent)])
     keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
-    await message.answer(text, reply_markup=keyboard)
+    await edit_screen(message, text, keyboard)
 
 
 @router.callback_query(F.data.startswith(("game-menu:", "game:", "g-act:")))

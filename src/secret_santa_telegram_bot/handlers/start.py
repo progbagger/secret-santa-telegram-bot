@@ -6,8 +6,9 @@ from aiogram.filters import CommandStart
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 from aiogram.utils.deep_linking import create_start_link
 
-from secret_santa_telegram_bot.handlers.games import WELCOME_TEXT, PendingGameNames, organizer_menu
+from secret_santa_telegram_bot.handlers.games import PendingGameNames
 from secret_santa_telegram_bot.handlers.invitations import PendingRecipients, cancel_recipient_selection
+from secret_santa_telegram_bot.handlers.menu import WELCOME_TEXT, clear_prompt_keyboard, main_menu
 from secret_santa_telegram_bot.registration import RegistrationError, ensure_registered
 from secret_santa_telegram_bot.repositories.backend import BackendClient
 
@@ -34,7 +35,8 @@ async def start(
         return
 
     dialog = (message.chat.id, user.id)
-    pending_game_names.pop(dialog, None)
+    if request := pending_game_names.pop(dialog, None):
+        await clear_prompt_keyboard(message, request.prompt_message_id)
     await cancel_recipient_selection(message, pending_recipients, dialog)
     try:
         await ensure_registered(backend_client, user.id, message.chat.id)
@@ -43,4 +45,4 @@ async def start(
         await message.answer("Сейчас не удалось открыть меню. Попробуйте отправить /start ещё раз.")
         return
 
-    await message.answer(WELCOME_TEXT, reply_markup=organizer_menu())
+    await message.answer(WELCOME_TEXT, reply_markup=main_menu())
