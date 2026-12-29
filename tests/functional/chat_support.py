@@ -55,6 +55,8 @@ class ChatServices:
         self.lose_create_response = False
         self.reject_game_name = False
         self.game_draws: dict[str, list[tuple[int, int]]] = {}
+        self.draw_result_unavailable = False
+        self.draw_result_overrides: dict[tuple[str, int], dict[str, str | int]] = {}
         self.game_change_gate: asyncio.Event | None = None
         self.game_change_started = asyncio.Event()
         self.lose_game_change_response = False
@@ -67,6 +69,9 @@ class ChatServices:
         self.invitation_answer_started = asyncio.Event()
         self.blocked_chats: set[int] = set()
         self.failed_deliveries: list[int] = []
+        self.telegram_profiles: dict[int, dict[str, Any]] = {}
+        self.profile_reads: list[int] = []
+        self.reject_protected_message: asyncio.Event | None = None
         self._update_id = 0
         self._bot_message_id = 100
 
@@ -186,8 +191,17 @@ class ChatServices:
                 return bot_identity()
             case "getUpdates":
                 return web.json_response({"ok": True, "result": await self.updates.get()})
+            case "getChat":
+                params = await self._telegram_params(request)
+                return self.get_chat(int(params["chat_id"]))
             case "sendMessage":
                 params = await self._telegram_params(request)
+                if self.reject_protected_message is not None and params.get("protect_content") in (True, "true"):
+                    self.reject_protected_message.set()
+                    return web.json_response(
+                        {"ok": False, "error_code": 400, "description": f"Rejected: {params['text']}"},
+                        status=400,
+                    )
                 chat_id = int(params["chat_id"])
                 if chat_id in self.blocked_chats:
                     self.failed_deliveries.append(chat_id)
@@ -208,6 +222,33 @@ class ChatServices:
     @staticmethod
     async def _telegram_params(request: web.Request) -> dict[str, Any]:
         return await request.json() if request.content_type == "application/json" else dict(await request.post())
+
+    def get_chat(self, chat_id: int) -> web.Response:
+        self.profile_reads.append(chat_id)
+        profile = self.telegram_profiles.get(chat_id)
+        if profile is None:
+            return web.json_response(
+                {"ok": False, "error_code": 400, "description": "Bad Request: chat not found"}, status=400
+            )
+        return web.json_response(
+            {
+                "ok": True,
+                "result": {
+                    "id": chat_id,
+                    "type": "private",
+                    "accent_color_id": 0,
+                    "max_reaction_count": 1,
+                    "accepted_gift_types": {
+                        "unlimited_gifts": False,
+                        "limited_gifts": False,
+                        "unique_gifts": False,
+                        "premium_subscription": False,
+                        "gifts_from_channels": False,
+                    },
+                    **profile,
+                },
+            }
+        )
 
     async def register(self, request: web.Request) -> web.Response:
         assert request.method == "POST"
@@ -251,16 +292,20 @@ class ChatServices:
 
     async def handle_games(self, request: web.Request) -> web.Response:
         assert request.headers.get("Authorization") == "Bearer service-token"
-        organizer_id, scope, *tail = request.path.removeprefix("/api/v1/users/").split("/")
+        actor_id, scope, *tail = request.path.removeprefix("/api/v1/users/").split("/")
         assert scope == "games"
         body = await request.json() if request.can_read_body else None
         self.game_requests.append((request.method, request.path, body))
-        own_games = [game for game in self.games.values() if game["organizer_user_id"] == int(organizer_id)]
+        if len(tail) == 2 and tail[1] == "draw-result":
+            assert request.method == "GET" and body is None
+            return self.get_draw_result(int(actor_id), tail[0])
+
+        own_games = [game for game in self.games.values() if game["organizer_user_id"] == int(actor_id)]
         if request.method == "POST" and not tail:
             assert body is not None
             if self.reject_game_name:
                 return web.json_response({"detail": []}, status=422)
-            game_id = self.add_game(int(organizer_id), body["name"])
+            game_id = self.add_game(int(actor_id), body["name"])
             if self.lose_create_response:
                 assert request.transport is not None
                 request.transport.close()
@@ -278,6 +323,21 @@ class ChatServices:
                 assert body is None
                 return await self.change_game(request, game["id"], tail[1:])
         return web.json_response({"detail": "Game or organizer not found"}, status=404)
+
+    def get_draw_result(self, user_id: int, game_id: str) -> web.Response:
+        game = self.games.get(game_id)
+        if game is None or user_id not in self.participants.get(game_id, ()) or user_id not in self.users.values():
+            return web.json_response({"detail": "Game or participant not found"}, status=404)
+        if game["state"] != "drawn":
+            return web.json_response({"detail": "Game draw has not been completed", "state": game["state"]}, status=409)
+        if self.draw_result_unavailable:
+            return web.json_response({"detail": "Game draw result could not be read"}, status=500)
+
+        recipient_id = next(recipient for giver, recipient in self.game_draws[game_id] if giver == user_id)
+        login = next(login for login, existing_id in self.users.items() if existing_id == recipient_id)
+        payload = {"recipient_user_id": recipient_id, "recipient_login": login}
+        payload.update(self.draw_result_overrides.get((game_id, user_id), {}))
+        return web.json_response(payload, headers={"Cache-Control": "no-store"})
 
     async def change_game(self, request: web.Request, game_id: str, action: list[str]) -> web.Response:
         self.game_change_started.set()
@@ -395,3 +455,16 @@ class ChatServices:
                 members.append(user_id)
         invitation.state = desired
         return invitation.response()
+
+
+async def open_menu(services: ChatServices, *, user_id: int = TELEGRAM_USER_ID) -> dict[str, Any]:
+    services.send_start(user_id=user_id, chat_id=user_id)
+    return await services.next_reply()
+
+
+async def click_and_read(
+    services: ChatServices, message: dict[str, Any], label: str, *, user_id: int = TELEGRAM_USER_ID
+) -> dict[str, Any]:
+    services.click(message, label, chat_id=user_id, user_id=user_id)
+    await services.next_callback_answer()
+    return await services.next_reply()

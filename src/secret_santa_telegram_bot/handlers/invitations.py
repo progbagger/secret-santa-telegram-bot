@@ -22,6 +22,7 @@ from aiogram.types import (
 from aiogram.utils.deep_linking import create_start_link
 
 from secret_santa_telegram_bot import games, invitations
+from secret_santa_telegram_bot.handlers.draw_results import draw_result_button
 from secret_santa_telegram_bot.invitations import InvitationAction
 from secret_santa_telegram_bot.registration import RegistrationError, private_user_id_for
 from secret_santa_telegram_bot.repositories.backend import BackendClient
@@ -264,7 +265,13 @@ def _inbox_page(cards: list[InvitationCardResponse], page: int) -> tuple[str, In
 
 
 async def _show_inbox(
-    message: Message, backend: BackendClient, user_id: int, *, page: int = 0, feedback: str = "", reply: bool = False
+    message: Message,
+    backend: BackendClient,
+    user_id: int,
+    *,
+    page: int = 0,
+    feedback: str = "",
+    result_button: InlineKeyboardButton | None = None,
 ) -> None:
     try:
         cards = await invitations.list_invitations(backend, user_id)
@@ -275,7 +282,10 @@ async def _show_inbox(
     else:
         text, keyboard = _inbox_page(cards, page)
 
-    reply_to = ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True) if reply else None
+    reply_to = None
+    if result_button is not None:
+        keyboard.inline_keyboard.insert(0, [result_button])
+        reply_to = ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True)
     await message.answer(feedback + text, reply_markup=keyboard, reply_parameters=reply_to)
 
 
@@ -338,7 +348,13 @@ async def answer_invitation(
         return
     else:
         if invitation.state == InvitationState.ACCEPTED:
-            await _show_inbox(message, backend_client, user_id, feedback="Ты вступил в игру.\n\n", reply=True)
+            await _show_inbox(
+                message,
+                backend_client,
+                user_id,
+                feedback="Ты вступил в игру.\n\n",
+                result_button=draw_result_button(invitation.game_id, callback.from_user.id),
+            )
             return
         text = "Приглашение отклонено."
 
