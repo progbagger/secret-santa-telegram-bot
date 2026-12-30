@@ -45,34 +45,34 @@ async def show_draw_result(
         await callback.answer(RESULT_NOT_FOUND)
         return
 
-    await callback.answer()
     try:
         user_id = await private_user_id_for(user.id, message.chat.id)
     except RegistrationError:
-        await message.answer(RETRY_RESULT)
+        await callback.answer(RETRY_RESULT, show_alert=True)
         return
     if user_id is None:
-        await message.answer("Чтобы открыть результат, отправь /start в личном чате с ботом.")
+        await callback.answer("Чтобы открыть результат, отправь /start в личном чате с ботом.", show_alert=True)
         return
 
     try:
         recipient = await draw_results.get_draw_recipient(backend_client, user_id, callback_data.game_id)
     except draw_results.DrawResultNotFoundError:
-        await message.answer(RESULT_NOT_FOUND)
+        await callback.answer(RESULT_NOT_FOUND, show_alert=True)
     except draw_results.DrawPendingError:
-        await message.answer(RESULT_PENDING)
+        await callback.answer(RESULT_PENDING, show_alert=True)
     except draw_results.DrawResultUnavailableError:
-        await message.answer(RETRY_RESULT)
+        await callback.answer(RETRY_RESULT, show_alert=True)
     else:
-        await _show_recipient(message, bot, recipient)
+        await _show_recipient(callback, message, bot, recipient)
 
 
-async def _show_recipient(message: Message, bot: Bot, recipient: DrawRecipient | None) -> None:
+async def _show_recipient(callback: CallbackQuery, message: Message, bot: Bot, recipient: DrawRecipient | None) -> None:
     name = await _recipient_name(bot, recipient) if recipient is not None else None
     if recipient is None or name is None:
-        await message.answer(PROFILE_UNAVAILABLE)
+        await callback.answer(PROFILE_UNAVAILABLE, show_alert=True)
         return
 
+    await callback.answer()
     profile = html.link(html.quote(name), f"tg://user?id={recipient.telegram_user_id}")
     try:
         await message.answer(

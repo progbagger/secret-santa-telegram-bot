@@ -2,6 +2,7 @@ import asyncio
 from dataclasses import dataclass
 from itertools import count
 from secrets import randbelow
+from typing import Self
 from uuid import UUID
 
 from aiogram import Bot, F, Router
@@ -17,12 +18,22 @@ from aiogram.types import (
     Message,
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
-    ReplyParameters,
 )
 from aiogram.utils.deep_linking import create_start_link
 
 from secret_santa_telegram_bot import games, invitations
 from secret_santa_telegram_bot.handlers.draw_results import draw_result_button
+from secret_santa_telegram_bot.handlers.menu import (
+    GamesMenu,
+    InvitationsInbox,
+    MainMenu,
+    MenuAction,
+    back_markup,
+    back_to,
+    edit_screen,
+    page_menu,
+    parent_callback,
+)
 from secret_santa_telegram_bot.invitations import InvitationAction
 from secret_santa_telegram_bot.registration import RegistrationError, private_user_id_for
 from secret_santa_telegram_bot.repositories.backend import BackendClient
@@ -31,7 +42,6 @@ from secret_santa_telegram_bot.repositories.backend_sdk import GameState, Invita
 router = Router()
 router.message.filter(F.chat.type == ChatType.PRIVATE, ~F.from_user.is_bot)
 
-INVITATIONS_PER_PAGE = 10
 INVITATION_NOT_FOUND = "Приглашение недоступно."
 READ_FAILED = "Сейчас не удалось загрузить данные. Попробуй ещё раз."
 _REQUEST_ID_LIMIT = 2**31 - 1
@@ -42,12 +52,13 @@ class InviteToGame(CallbackData, prefix="game-invite"):
     game_id: UUID
 
 
-class InvitationsInbox(CallbackData, prefix="invitations"):
-    page: int = 0
-
-
 class OpenInvitation(CallbackData, prefix="invitation"):
     invitation_id: UUID
+    page: int = 0
+
+    @classmethod
+    def unpack(cls, value: str) -> Self:
+        return super().unpack(f"{value}:0" if value.count(":") == 1 else value)
 
 
 class AnswerInvitation(CallbackData, prefix="invite-answer"):
@@ -65,10 +76,6 @@ class RecipientRequest:
 type PendingRecipients = dict[tuple[int, int], RecipientRequest]
 
 
-def inbox_button() -> InlineKeyboardButton:
-    return InlineKeyboardButton(text="Приглашения", callback_data=InvitationsInbox().pack())
-
-
 async def cancel_recipient_selection(
     message: Message, pending_recipients: PendingRecipients, dialog: tuple[int, int]
 ) -> bool:
@@ -78,11 +85,7 @@ async def cancel_recipient_selection(
     return True
 
 
-def _inbox_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[[inbox_button()]])
-
-
-def _answer_keyboard(invitation_id: UUID, *, show_inbox: bool = False) -> InlineKeyboardMarkup:
+def _answer_keyboard(invitation_id: UUID, parent: InvitationsInbox) -> InlineKeyboardMarkup:
     rows = [
         [
             InlineKeyboardButton(
@@ -91,8 +94,7 @@ def _answer_keyboard(invitation_id: UUID, *, show_inbox: bool = False) -> Inline
             for text, action in [("Вступить", InvitationAction.ACCEPT), ("Отказаться", InvitationAction.DECLINE)]
         ]
     ]
-    if show_inbox:
-        rows.append([inbox_button()])
+    rows.append([back_to(parent)])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -106,14 +108,13 @@ async def _private_action(callback: CallbackQuery) -> tuple[Message, int] | None
         await callback.answer("Открой личный чат с ботом и отправь /start.")
         return None
 
-    await callback.answer()
     try:
         user_id = await private_user_id_for(callback.from_user.id, message.chat.id)
     except RegistrationError:
-        await message.answer(READ_FAILED)
+        await callback.answer(READ_FAILED, show_alert=True)
         return None
     if user_id is None:
-        await message.answer("Чтобы открыть меню, отправь /start.")
+        await callback.answer("Чтобы открыть меню, отправь /start.", show_alert=True)
         return None
     return message, user_id
 
@@ -128,23 +129,26 @@ async def ask_for_recipient(
     actor = await _private_action(callback)
     if actor is None:
         return
+    await callback.answer()
     message, organizer_id = actor
+    parent = parent_callback(message, GamesMenu) or GamesMenu(action=MenuAction.LIST)
+    dialog = (message.chat.id, callback.from_user.id)
+    if dialog in pending_recipients:
+        return
 
     try:
         game = await games.get_game(backend_client, organizer_id, callback_data.game_id)
     except games.GameNotAvailableError:
-        await message.answer("Игра недоступна. Открой «Мои игры» ещё раз.")
+        await edit_screen(message, "Игра недоступна. Открой «Мои игры» ещё раз.", back_markup(parent))
         return
     except games.GameRequestRejectedError, games.GamesUnavailableError:
-        await message.answer(READ_FAILED)
+        await edit_screen(message, READ_FAILED, message.reply_markup or back_markup(parent))
         return
     if game.state != GameState.REGISTRATION_OPEN:
-        await message.answer("Набор закрыт. Сейчас нельзя пригласить участника.")
+        await edit_screen(message, "Набор закрыт. Сейчас нельзя пригласить участника.", back_markup(parent))
         return
 
-    dialog = (message.chat.id, callback.from_user.id)
     if dialog in pending_recipients:
-        await message.answer("Выбери получателя на клавиатуре или отправь /cancel.")
         return
 
     request = RecipientRequest(next(_request_ids) % _REQUEST_ID_LIMIT + 1, game.id, game.name)
@@ -227,7 +231,7 @@ async def _create_and_deliver(
             await bot.send_message(
                 created.recipient_chat_id,
                 _invitation_text(request.game_name),
-                reply_markup=_answer_keyboard(created.invitation_id),
+                reply_markup=_answer_keyboard(created.invitation_id, InvitationsInbox()),
             )
         except TelegramAPIError:
             pass
@@ -244,24 +248,19 @@ async def _create_and_deliver(
 
 def _inbox_page(cards: list[InvitationCardResponse], page: int) -> tuple[str, InlineKeyboardMarkup]:
     if not cards:
-        return "У тебя нет ожидающих приглашений.", _inbox_keyboard()
+        return "У тебя нет ожидающих приглашений.", back_markup(MainMenu())
 
-    pages = (len(cards) + INVITATIONS_PER_PAGE - 1) // INVITATIONS_PER_PAGE
-    page = min(max(page, 0), pages - 1)
-    first = page * INVITATIONS_PER_PAGE
-    rows = [
-        [InlineKeyboardButton(text=card.game_name, callback_data=OpenInvitation(invitation_id=card.id).pack())]
-        for card in cards[first : first + INVITATIONS_PER_PAGE]
-    ]
-    navigation = [
-        InlineKeyboardButton(text=label, callback_data=InvitationsInbox(page=target).pack())
-        for label, target in [("← Назад", page - 1), ("Дальше →", page + 1)]
-        if 0 <= target < pages
-    ]
-    if navigation:
-        rows.append(navigation)
-    title = f"Приглашения · {page + 1}/{pages}" if pages > 1 else "Приглашения"
-    return title, InlineKeyboardMarkup(inline_keyboard=rows)
+    return page_menu(
+        "Приглашения",
+        cards,
+        page,
+        lambda card, active_page: InlineKeyboardButton(
+            text=card.game_name,
+            callback_data=OpenInvitation(invitation_id=card.id, page=active_page).pack(),
+        ),
+        lambda active_page: InvitationsInbox(page=active_page),
+        MainMenu(),
+    )
 
 
 async def _show_inbox(
@@ -270,23 +269,17 @@ async def _show_inbox(
     user_id: int,
     *,
     page: int = 0,
-    feedback: str = "",
-    result_button: InlineKeyboardButton | None = None,
 ) -> None:
     try:
         cards = await invitations.list_invitations(backend, user_id)
     except invitations.InvitationNotFoundError:
-        text, keyboard = "Не удалось найти пользователя. Открой меню через /start.", _inbox_keyboard()
+        text, keyboard = "Не удалось найти пользователя. Открой меню через /start.", back_markup(MainMenu())
     except invitations.InvitationsUnavailableError:
-        text, keyboard = READ_FAILED, _inbox_keyboard()
+        text, keyboard = READ_FAILED, back_markup(MainMenu())
     else:
         text, keyboard = _inbox_page(cards, page)
 
-    reply_to = None
-    if result_button is not None:
-        keyboard.inline_keyboard.insert(0, [result_button])
-        reply_to = ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True)
-    await message.answer(feedback + text, reply_markup=keyboard, reply_parameters=reply_to)
+    await edit_screen(message, text, keyboard)
 
 
 @router.callback_query(InvitationsInbox.filter())
@@ -295,6 +288,7 @@ async def show_invitations(
 ) -> None:
     actor = await _private_action(callback)
     if actor is not None:
+        await callback.answer()
         message, user_id = actor
         await _show_inbox(message, backend_client, user_id, page=callback_data.page)
 
@@ -306,21 +300,23 @@ async def show_invitation(
     actor = await _private_action(callback)
     if actor is None:
         return
+    await callback.answer()
     message, user_id = actor
+    parent = InvitationsInbox(page=callback_data.page)
 
     try:
         cards = await invitations.list_invitations(backend_client, user_id)
     except invitations.InvitationNotFoundError:
-        await message.answer(INVITATION_NOT_FOUND, reply_markup=_inbox_keyboard())
+        await edit_screen(message, INVITATION_NOT_FOUND, back_markup(parent))
         return
     except invitations.InvitationsUnavailableError:
-        await message.answer(READ_FAILED, reply_markup=_inbox_keyboard())
+        await edit_screen(message, READ_FAILED, back_markup(parent))
         return
     card = next((candidate for candidate in cards if candidate.id == callback_data.invitation_id), None)
     if card is None:
-        await message.answer(INVITATION_NOT_FOUND, reply_markup=_inbox_keyboard())
+        await edit_screen(message, INVITATION_NOT_FOUND, back_markup(parent))
         return
-    await message.answer(_invitation_text(card.game_name), reply_markup=_answer_keyboard(card.id, show_inbox=True))
+    await edit_screen(message, _invitation_text(card.game_name), _answer_keyboard(card.id, parent))
 
 
 @router.callback_query(AnswerInvitation.filter())
@@ -331,34 +327,37 @@ async def answer_invitation(
     if actor is None:
         return
     message, user_id = actor
+    parent = parent_callback(message, InvitationsInbox) or InvitationsInbox()
+    keyboard = back_markup(parent)
 
     try:
         invitation = await invitations.respond_to_invitation(
             backend_client, user_id, callback_data.invitation_id, callback_data.action
         )
     except invitations.InvitationNotFoundError:
-        await message.answer(INVITATION_NOT_FOUND, reply_markup=_inbox_keyboard())
+        await callback.answer(INVITATION_NOT_FOUND, show_alert=True)
         return
     except invitations.RegistrationClosedError:
-        text = "Набор закрыт. Сейчас вступить в игру нельзя."
-    except invitations.InvitationConflictError:
-        text = "Приглашение уже закрыто. Изменить ответ нельзя."
-    except invitations.InvitationsUnavailableError:
-        await message.answer("Не удалось подтвердить ответ. Попробуй снова нажать ту же кнопку.")
+        await callback.answer("Набор закрыт. Сейчас вступить в игру нельзя.", show_alert=True)
         return
-    else:
-        if invitation.state == InvitationState.ACCEPTED:
-            await _show_inbox(
-                message,
-                backend_client,
-                user_id,
-                feedback="Ты вступил в игру.\n\n",
-                result_button=draw_result_button(invitation.game_id, callback.from_user.id),
-            )
-            return
-        text = "Приглашение отклонено."
+    except invitations.InvitationConflictError:
+        await callback.answer("Приглашение уже закрыто. Изменить ответ нельзя.", show_alert=True)
+        return
+    except invitations.InvitationsUnavailableError:
+        await callback.answer("Не удалось подтвердить ответ. Попробуй снова нажать ту же кнопку.", show_alert=True)
+        return
 
-    await _show_inbox(message, backend_client, user_id, feedback=text + "\n\n")
+    text = "Приглашение отклонено."
+    if invitation.state == InvitationState.ACCEPTED:
+        text = "Ты вступил в игру."
+        keyboard.inline_keyboard.insert(0, [draw_result_button(invitation.game_id, callback.from_user.id)])
+    if message.text and message.text.startswith("Приглашение в игру «"):
+        text = f"{message.text}\n\n{text}"
+    elif message.text and message.text.endswith(f"\n\n{text}"):
+        text = message.text
+
+    await callback.answer()
+    await edit_screen(message, text, keyboard)
 
 
 @router.callback_query(F.data.startswith(("game-invite:", "invitations:", "invitation:", "invite-answer:")))

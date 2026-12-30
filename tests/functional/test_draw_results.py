@@ -43,6 +43,11 @@ def _has_result_button(card: dict[str, Any]) -> bool:
     return any(button["text"] == RESULT_BUTTON for row in reply_markup(card)["inline_keyboard"] for button in row)
 
 
+async def _result_alert(services: ChatServices, card: dict[str, Any], user_id: int = ORGANIZER) -> dict[str, Any]:
+    services.click(card, RESULT_BUTTON, chat_id=user_id, user_id=user_id)
+    return await services.next_callback_answer()
+
+
 async def _open_card(services: ChatServices, menu: dict[str, Any]) -> dict[str, Any]:
     listing = await click_and_read(services, menu, "Мои игры")
     return await click_and_read(services, listing, GAME_NAME)
@@ -142,7 +147,7 @@ async def test_participant_sees_that_draw_is_pending(services: ChatServices, sta
     card = await _open_card(services, menu)
 
     # act
-    pending = await click_and_read(services, card, RESULT_BUTTON)
+    pending = await _result_alert(services, card)
 
     # assert
     assert "Жеребьёвка ещё не проведена" in pending["text"]
@@ -162,8 +167,7 @@ async def test_group_foreign_button_and_unconfirmed_chat_do_not_request_results(
     services.click(card, RESULT_BUTTON, chat_id=INVITED, user_id=INVITED)
     foreign = await services.next_callback_answer()
     services.click(card, RESULT_BUTTON, chat_id=INVITED, user_id=ORGANIZER)
-    await services.next_callback_answer()
-    unconfirmed = await services.next_reply()
+    unconfirmed = await services.next_callback_answer()
 
     # assert
     assert group["text"] == "Открой личный чат с ботом и отправь /start."
@@ -187,7 +191,7 @@ async def test_old_button_cannot_get_result_for_missing_game_or_nonmember_organi
         assert not _has_result_button(await _open_card(services, menu))
 
     # act
-    response = await click_and_read(services, old_card, RESULT_BUTTON)
+    response = await _result_alert(services, old_card)
 
     # assert
     assert response["text"] == NOT_FOUND
@@ -205,7 +209,7 @@ async def test_former_participant_cannot_get_result_from_their_join_card(service
     services.participants[game_id].remove(BACKEND_USER_ID + 1)
 
     # act
-    response = await click_and_read(services, joined_card, RESULT_BUTTON, user_id=INVITED)
+    response = await _result_alert(services, joined_card, INVITED)
 
     # assert
     assert response["text"] == NOT_FOUND
@@ -221,7 +225,7 @@ async def test_result_can_be_requested_again_after_a_backend_error(
     services.draw_result_unavailable = True
 
     # act
-    unavailable = await click_and_read(services, card, RESULT_BUTTON)
+    unavailable = await _result_alert(services, card)
     services.draw_result_unavailable = False
     success = await click_and_read(services, card, RESULT_BUTTON)
 
@@ -254,7 +258,7 @@ async def test_unverified_recipient_is_not_displayed(
             services.draw_result_overrides[key] = {"recipient_login": f"telegram:0{INVITED}"}
 
     # act
-    response = await click_and_read(services, card, RESULT_BUTTON)
+    response = await _result_alert(services, card)
 
     # assert
     assert "не удалось показать получателя в Telegram" in response["text"]

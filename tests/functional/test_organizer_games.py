@@ -1,5 +1,4 @@
 import asyncio
-import json
 import signal
 from typing import Any
 
@@ -23,8 +22,7 @@ MANAGEMENT_BUTTONS = {"Пригласить", "Участвовать", "Зак�
 
 
 async def request_game_name(services: ChatServices) -> dict[str, Any]:
-    services.click(await open_menu(services), "Создать игру")
-    return await services.next_reply()
+    return await click_and_read(services, await open_menu(services), "Создать игру")
 
 
 async def open_game_for_management(services: ChatServices) -> tuple[str, dict[str, Any]]:
@@ -43,28 +41,33 @@ def management_buttons(reply: dict[str, Any]) -> set[str]:
     }
 
 
-async def test_organizer_creates_game_and_reads_fresh_card_when_reopening_it(services: ChatServices) -> None:
+@pytest.mark.parametrize("use_reply", [False, True], ids=["plain-message", "reply"])
+async def test_organizer_creates_game_and_reads_fresh_card_when_reopening_it(
+    services: ChatServices, use_reply: bool
+) -> None:
     # arrange
     prompt = await request_game_name(services)
-    markup = prompt["reply_markup"]
-    if isinstance(markup, str):
-        markup = json.loads(markup)
-    assert markup["force_reply"]
 
     # act
-    services.send_text("  Новый год  ", reply_to=prompt)
+    services.send_text("  Новый год  ", reply_to=prompt if use_reply else None)
     created = await services.next_reply()
     (game_id,) = services.games
-    services.click(created, "Мои игры")
-    listing = await services.next_reply()
-    services.click(listing, "Новый год")
-    first_card = await services.next_reply()
+    listing = await click_and_read(services, created, "Мои игры")
+    first_card = await click_and_read(services, listing, "Новый год")
     services.games[game_id]["state"] = "registration_closed"
     services.participants[game_id] = [BACKEND_USER_ID, BACKEND_USER_ID + 1]
-    services.click(listing, "Новый год")
-    updated_card = await services.next_reply()
+    listing = await click_and_read(services, first_card, "Назад")
+    updated_card = await click_and_read(services, listing, "Новый год")
 
     # assert
+    assert "force_reply" not in reply_markup(prompt)
+    assert button_data(prompt, "Назад")
+    assert created["message_id"] != prompt["message_id"]
+    assert first_card["message_id"] == updated_card["message_id"] == created["message_id"]
+    assert [mid for method, _, mid in services.telegram_writes if method == "sendMessage"] == [
+        prompt["message_id"],
+        created["message_id"],
+    ]
     assert created["text"] == "Игра «Новый год» создана. Набор открыт."
     assert first_card["text"] == "Игра «Новый год»\nНабор открыт\nУчастников: 0"
     assert updated_card["text"] == "Игра «Новый год»\nНабор закрыт\nУчастников: 2\nТы в числе участников."
@@ -73,6 +76,7 @@ async def test_organizer_creates_game_and_reads_fresh_card_when_reopening_it(ser
         ("GET", GAMES_PATH, None),
         ("GET", f"{GAMES_PATH}/{game_id}", None),
         ("GET", f"{GAMES_PATH}/{game_id}/participants", None),
+        ("GET", GAMES_PATH, None),
         ("GET", f"{GAMES_PATH}/{game_id}", None),
         ("GET", f"{GAMES_PATH}/{game_id}/participants", None),
     ]
@@ -93,24 +97,33 @@ async def test_list_indicates_no_games_when_only_another_organizer_has_games(ser
     assert services.game_requests == [("GET", GAMES_PATH, None)]
 
 
-async def test_organizer_can_open_a_game_on_the_next_page(services: ChatServices) -> None:
+async def test_games_pagination_returns_to_the_previous_page_after_card_actions(services: ChatServices) -> None:
     # arrange
     menu = await open_menu(services)
     for number in range(1, 12):
         services.add_game(BACKEND_USER_ID, f"Игра {number}")
 
     # act
-    services.click(menu, "Мои игры")
-    first_page = await services.next_reply()
-    services.click(first_page, "Дальше →")
-    second_page = await services.next_reply()
-    services.click(second_page, "Игра 11")
-    card = await services.next_reply()
+    first_page = await click_and_read(services, menu, "Мои игры")
+    second_page = await click_and_read(services, first_page, ">")
+    card = await click_and_read(services, second_page, "Игра 11")
+    joined = await click_and_read(services, card, "Участвовать")
+    back_to_list = await click_and_read(services, joined, "Назад")
+    previous_page = await click_and_read(services, back_to_list, "<")
+    back_to_main = await click_and_read(services, previous_page, "Назад")
 
     # assert
     assert first_page["text"] == "Мои игры · 1/2"
     assert second_page["text"] == "Мои игры · 2/2"
     assert card["text"] == "Игра «Игра 11»\nНабор открыт\nУчастников: 0"
+    assert back_to_list["text"] == second_page["text"]
+    assert previous_page["text"] == first_page["text"]
+    assert reply_markup(back_to_main) == reply_markup(menu)
+    assert reply_markup(first_page)["inline_keyboard"][-2][0]["text"] == ">"
+    assert reply_markup(second_page)["inline_keyboard"][-2][0]["text"] == "<"
+    assert len(reply_markup(first_page)["inline_keyboard"]) == 8
+    assert {mid for _, _, mid in services.telegram_writes} == {menu["message_id"]}
+    assert [method for method, _, _ in services.telegram_writes] == ["sendMessage"] + ["editMessageText"] * 7
 
 
 @pytest.mark.parametrize("invalid", ["   ", "а" * 121], ids=["blank", "too-long"])
@@ -127,26 +140,31 @@ async def test_invalid_name_makes_no_request_and_can_be_corrected(services: Chat
 
     # assert
     assert "от 1 до 120 символов" in correction["text"]
+    assert button_data(correction, "Назад")
+    assert len({prompt["message_id"], correction["message_id"], created["message_id"]}) == 3
     assert requests_after_invalid == []
     assert "создана" in created["text"]
     assert services.game_requests == [("POST", GAMES_PATH, {"name": "а" * 120})]
 
 
-@pytest.mark.parametrize("command", ["/cancel", "/start"])
-async def test_leaving_name_input_invalidates_the_old_prompt(services: ChatServices, command: str) -> None:
+@pytest.mark.parametrize("action", ["/cancel", "/start", "Назад"])
+async def test_leaving_name_input_invalidates_the_old_prompt(services: ChatServices, action: str) -> None:
     # arrange
     old_prompt = await request_game_name(services)
 
     # act
-    services.send_text(command)
-    menu = await services.next_reply()
+    if action == "Назад":
+        menu = await click_and_read(services, old_prompt, action)
+    else:
+        services.send_text(action)
+        menu = await services.next_reply()
     services.send_text("Старое название", reply_to=old_prompt)
-    expired = await services.next_reply()
+    refreshed = await click_and_read(services, menu, "Мои игры")
 
     # assert
     assert button_data(menu, "Создать игру")
-    assert expired["text"] == "Этот запрос названия уже закрыт."
-    assert not services.game_requests
+    assert "нет игр" in refreshed["text"]
+    assert services.game_requests == [("GET", GAMES_PATH, None)]
 
 
 async def test_duplicate_delivery_of_name_creates_only_one_game(services: ChatServices) -> None:
@@ -154,15 +172,43 @@ async def test_duplicate_delivery_of_name_creates_only_one_game(services: ChatSe
     prompt = await request_game_name(services)
 
     # act
-    services.send_text("Обмен подарками", reply_to=prompt, deliveries=2)
-    replies = [await services.next_reply() for _ in range(2)]
+    services.send_text("Обмен подарками", deliveries=2)
+    created = await services.next_reply()
+    listing = await click_and_read(services, created, "Мои игры")
 
     # assert
-    assert {reply["text"] for reply in replies} == {
-        "Игра «Обмен подарками» создана. Набор открыт.",
-        "Этот запрос названия уже закрыт.",
-    }
-    assert services.game_requests == [("POST", GAMES_PATH, {"name": "Обмен подарками"})]
+    assert created["text"] == "Игра «Обмен подарками» создана. Набор открыт."
+    assert button_data(listing, "Обмен подарками")
+    assert [mid for method, _, mid in services.telegram_writes if method == "sendMessage"] == [
+        prompt["message_id"],
+        created["message_id"],
+    ]
+    assert services.game_requests == [("POST", GAMES_PATH, {"name": "Обмен подарками"}), ("GET", GAMES_PATH, None)]
+
+
+async def test_old_back_button_and_another_chat_do_not_cancel_the_current_prompt(services: ChatServices) -> None:
+    # arrange
+    initial = await request_game_name(services)
+    services.send_text("  ")
+    correction = await services.next_reply()
+
+    # act
+    services.click(initial, "Назад")
+    await services.next_callback_answer()
+    services.send_text("Чужая игра", user_id=TELEGRAM_USER_ID - 1)
+    services.send_text("/unknown")
+    services.send_text("Обмен подарками")
+    created = await services.next_reply()
+    card = await click_and_read(services, created, "Открыть карточку")
+    root = await click_and_read(services, card, "Назад")
+
+    # assert
+    assert "от 1 до 120 символов" in correction["text"]
+    assert created["text"] == "Игра «Обмен подарками» создана. Набор открыт."
+    assert button_data(root, "Создать игру")
+    assert [request for request in services.game_requests if request[0] == "POST"] == [
+        ("POST", GAMES_PATH, {"name": "Обмен подарками"})
+    ]
 
 
 async def test_lost_create_response_suggests_reading_list_without_retrying_post(
@@ -214,12 +260,13 @@ async def test_an_inaccessible_game_button_never_opens_the_card(services: ChatSe
     if foreign:
         user_id += 1
         organizer_id += 1
-        await open_menu(services, user_id=user_id)
+        target = await open_menu(services, user_id=user_id)
     else:
         del services.games[game_id]
+        target = listing
 
     # act
-    services.click(listing, "Личная игра", chat_id=user_id, user_id=user_id)
+    services.send_callback(target, button_data(listing, "Личная игра"), chat_id=user_id, user_id=user_id)
     reply = await services.next_reply()
 
     # assert
@@ -249,7 +296,9 @@ async def test_organizer_can_join_close_and_reopen_registration(services: ChatSe
 
     # act
     joined = await click_and_read(services, card, "Участвовать")
-    joined_again = await click_and_read(services, card, "Участвовать")
+    services.click(card, "Участвовать")
+    await services.next_callback_answer()
+    joined_again = await asyncio.wait_for(services.unmodified_edits.get(), timeout=10)
     closed = await click_and_read(services, joined, "Закрыть набор")
     closed_again = await click_and_read(services, joined, "Закрыть набор")
     reopened = await click_and_read(services, closed, "Открыть набор снова")
@@ -259,7 +308,8 @@ async def test_organizer_can_join_close_and_reopen_registration(services: ChatSe
     assert management_buttons(card) == {"Пригласить", "Участвовать", "Закрыть набор"}
     assert management_buttons(joined) == management_buttons(reopened) == {"Пригласить", "Закрыть набор"}
     assert management_buttons(closed) == {"Открыть набор снова", "Провести жеребьёвку"}
-    assert joined["text"] == joined_again["text"] == reopened["text"]
+    assert joined["message_id"] == joined_again
+    assert joined["text"] == reopened["text"]
     assert joined["text"].endswith("Участников: 1\nТы в числе участников.")
     assert "Набор закрыт" in closed["text"]
     assert "Кнопка устарела" in closed_again["text"]
@@ -369,14 +419,16 @@ async def test_management_button_for_inaccessible_game_does_not_change_it(
     actor = TELEGRAM_USER_ID
     if foreign:
         actor += 1
-        await open_menu(services, user_id=actor)
+        target = await open_menu(services, user_id=actor)
     else:
         del services.games[game_id]
+        target = card
 
     # act
     services.click(card, "Закрыть набор", chat_id=-100)
     group = await services.next_callback_answer()
-    rejected = await click_and_read(services, card, "Закрыть набор", user_id=actor)
+    services.send_callback(target, button_data(card, "Закрыть набор"), chat_id=actor, user_id=actor)
+    rejected = await services.next_reply()
 
     # assert
     assert group["text"] == "Открой личный чат с ботом и отправь /start."
