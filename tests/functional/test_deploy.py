@@ -26,11 +26,15 @@ code = runpy.run_path(sys.argv[1])
 with socket.socket(fileno=0) as connection:
     raise SystemExit(code["serve"](connection, tuple(sys.argv[2:])))
 """
+TEST_REVISION = "deploy_test"
+TEST_MIGRATION_PATH = "migrations/versions/deploy_test.py"
+TEST_MIGRATION_DOCKERFILE = f"COPY {TEST_MIGRATION_PATH} /app/migrations/versions/"
+READ_REVISION = "SELECT version_num FROM alembic_version"
 TEST_MIGRATION = """\
 from alembic import op
 
-revision = "0002"
-down_revision = "0001"
+revision = {revision!r}
+down_revision = {parent!r}
 branch_labels = None
 depends_on = None
 
@@ -95,9 +99,10 @@ class Server:
     async def commit(self, dockerfile: str, *, migration: str | None = None) -> str:
         (self.upstream / "Dockerfile").write_text(f"FROM {self.base_image}\n{dockerfile}\n")
         if migration is not None:
-            path = self.upstream / "migrations" / "versions" / "0002_deploy_test.py"
+            parent = await self.sql(READ_REVISION)
+            path = self.upstream / TEST_MIGRATION_PATH
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(TEST_MIGRATION.format(finish=migration))
+            path.write_text(TEST_MIGRATION.format(revision=TEST_REVISION, parent=parent, finish=migration))
         (await command("git", "add", ".", directory=self.upstream)).success()
         (await command("git", "commit", "-m", "Тестовый релиз", directory=self.upstream)).success()
         sha = (await command("git", "rev-parse", "HEAD", directory=self.upstream)).success()
@@ -254,10 +259,11 @@ async def test_deploy_builds_checked_commit_and_replaces_only_the_poller(server:
         (await command("docker", "update", "--restart", "unless-stopped", name, directory=server.directory)).success()
 
     original_env = (server.directory / ".env").read_text()
-    await server.sql("INSERT INTO telegram_users VALUES (11, 12, 13)")
-    sha = await server.commit(
-        "COPY migrations/versions/0002_deploy_test.py /app/migrations/versions/", migration="pass"
+    await server.sql(
+        "INSERT INTO telegram_users (telegram_user_id, backend_user_id, private_chat_id) VALUES (11, 12, 13)"
     )
+    original_user = await server.sql("SELECT * FROM telegram_users")
+    sha = await server.commit(TEST_MIGRATION_DOCKERFILE, migration="pass")
 
     # act
     result = await server.deploy(sha)
@@ -272,8 +278,8 @@ async def test_deploy_builds_checked_commit_and_replaces_only_the_poller(server:
     assert await server.inspect(bot, "{{.State.Health.Status}} {{.HostConfig.RestartPolicy.Name}}") == (
         "healthy unless-stopped"
     )
-    assert await server.sql("SELECT version_num FROM alembic_version") == "0002"
-    assert await server.sql("SELECT * FROM telegram_users") == "11|12|13"
+    assert await server.sql(READ_REVISION) == TEST_REVISION
+    assert await server.sql("SELECT * FROM telegram_users") == original_user
     assert (server.directory / ".env").read_text() == original_env
     if legacy_one_off:
         assert await server.inspect(name, "{{.State.Status}} {{.HostConfig.RestartPolicy.Name}}") == "exited no"
@@ -324,7 +330,7 @@ async def test_cutover_moves_proxy_mount_and_keeps_it_for_later_deployments(serv
     [
         ("RUN false", None, "Сборка образа", True),
         (
-            "COPY migrations/versions/0002_deploy_test.py /app/migrations/versions/",
+            TEST_MIGRATION_DOCKERFILE,
             "raise RuntimeError('migration failed')",
             "Применение миграций",
             False,
@@ -338,6 +344,7 @@ async def test_failed_release_reports_the_failing_stage(
 ) -> None:
     # arrange
     bot, postgres, proxy = [await server.container(service) for service in ("bot", "postgres", "proxy")]
+    original_revision = await server.sql(READ_REVISION)
     sha = await server.commit(dockerfile, migration=migration)
 
     # act
@@ -351,7 +358,7 @@ async def test_failed_release_reports_the_failing_stage(
     assert await server.container("bot") == (bot if baseline_running else "")
     assert await server.container("postgres") == postgres
     assert await server.container("proxy") == proxy
-    assert await server.sql("SELECT version_num FROM alembic_version") == "0001"
+    assert await server.sql(READ_REVISION) == original_revision
 
 
 async def test_parallel_deploy_is_rejected_before_touching_containers(server: Server) -> None:
