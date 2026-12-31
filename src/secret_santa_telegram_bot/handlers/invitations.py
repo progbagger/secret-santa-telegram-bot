@@ -1,13 +1,17 @@
 import asyncio
-from dataclasses import dataclass
+import re
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field
 from itertools import count
 from secrets import randbelow
-from typing import Self
+from typing import Any, Self
 from uuid import UUID
+from weakref import WeakValueDictionary
 
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramAPIError
+from aiogram.filters import Command
 from aiogram.filters.callback_data import CallbackData
 from aiogram.types import (
     CallbackQuery,
@@ -18,6 +22,7 @@ from aiogram.types import (
     Message,
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
+    TelegramObject,
 )
 from aiogram.utils.deep_linking import create_start_link
 
@@ -28,13 +33,14 @@ from secret_santa_telegram_bot.handlers.menu import (
     InvitationsInbox,
     MainMenu,
     MenuAction,
+    OpenGame,
     back_markup,
     back_to,
     edit_screen,
     page_menu,
     parent_callback,
 )
-from secret_santa_telegram_bot.invitations import InvitationAction
+from secret_santa_telegram_bot.invitations import MAX_RECIPIENTS, CreatedInvitation, InvitationAction, InvitationBatch
 from secret_santa_telegram_bot.registration import RegistrationError, private_user_id_for
 from secret_santa_telegram_bot.repositories.backend import BackendClient
 from secret_santa_telegram_bot.repositories.backend_sdk import GameState, InvitationCardResponse, InvitationState
@@ -46,6 +52,7 @@ INVITATION_NOT_FOUND = "Приглашение недоступно."
 READ_FAILED = "Сейчас не удалось загрузить данные. Попробуй ещё раз."
 _REQUEST_ID_LIMIT = 2**31 - 1
 _request_ids = count(randbelow(_REQUEST_ID_LIMIT))
+_OTHER_COMMAND = Command(re.compile(r"(?!start$|cancel$)[A-Za-z0-9_]{1,32}$"))
 
 
 class InviteToGame(CallbackData, prefix="game-invite"):
@@ -71,18 +78,56 @@ class RecipientRequest:
     request_id: int
     game_id: UUID
     game_name: str
+    screen_message_id: int
+    keyboard_message_id: int
+    received_messages: set[int] = field(default_factory=set)
+
+    def claim(self, message_id: int) -> bool:
+        if message_id <= self.keyboard_message_id or message_id in self.received_messages:
+            return False
+        self.received_messages.add(message_id)
+        return True
 
 
-type PendingRecipients = dict[tuple[int, int], RecipientRequest]
+type Dialog = tuple[int, int]
 
 
-async def cancel_recipient_selection(
-    message: Message, pending_recipients: PendingRecipients, dialog: tuple[int, int]
-) -> bool:
-    if pending_recipients.pop(dialog, None) is None:
-        return False
-    await message.answer("Выбор получателя отменён.", reply_markup=ReplyKeyboardRemove())
-    return True
+class PendingRecipients:
+    def __init__(self) -> None:
+        self.requests: dict[Dialog, RecipientRequest] = {}
+        self._locks: WeakValueDictionary[Dialog, asyncio.Lock] = WeakValueDictionary()
+
+    def lock(self, dialog: Dialog) -> asyncio.Lock:
+        return self._locks.setdefault(dialog, asyncio.Lock())
+
+    async def close(self, message: Message, dialog: Dialog) -> bool:
+        if self.requests.pop(dialog, None) is None:
+            return False
+        await message.answer("Выбор получателей завершён.", reply_markup=ReplyKeyboardRemove())
+        return True
+
+
+async def cancel_recipient_selection(message: Message, pending_recipients: PendingRecipients, dialog: Dialog) -> bool:
+    async with pending_recipients.lock(dialog):
+        return await pending_recipients.close(message, dialog)
+
+
+async def close_picker_on_command(
+    handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]], event: TelegramObject, data: dict[str, Any]
+) -> Any:
+    if (
+        isinstance(event, Message)
+        and event.chat.type == ChatType.PRIVATE
+        and event.from_user
+        and not event.from_user.is_bot
+        and (event.text or event.caption or "").lstrip().startswith("/")
+    ):
+        pending: PendingRecipients = data["pending_recipients"]
+        dialog = (event.chat.id, event.from_user.id)
+        # /start and /cancel already close the picker in their handlers.
+        if await _OTHER_COMMAND(event, data["bot"]):
+            await cancel_recipient_selection(event, pending, dialog)
+    return await handler(event, data)
 
 
 def _answer_keyboard(invitation_id: UUID, parent: InvitationsInbox) -> InlineKeyboardMarkup:
@@ -131,50 +176,77 @@ async def ask_for_recipient(
         return
     await callback.answer()
     message, organizer_id = actor
-    parent = parent_callback(message, GamesMenu) or GamesMenu(action=MenuAction.LIST)
     dialog = (message.chat.id, callback.from_user.id)
-    if dialog in pending_recipients:
-        return
+    async with pending_recipients.lock(dialog):
+        await _show_recipient_picker(
+            message, backend_client, pending_recipients, dialog, organizer_id, callback_data.game_id
+        )
+
+
+async def _show_recipient_picker(
+    message: Message,
+    backend: BackendClient,
+    pending: PendingRecipients,
+    dialog: Dialog,
+    organizer_id: int,
+    game_id: UUID,
+) -> None:
+    parent = parent_callback(message, GamesMenu) or parent_callback(message, MainMenu)
+    if parent is None:
+        parent = GamesMenu(action=MenuAction.LIST)
+    page = parent.page if isinstance(parent, GamesMenu) else -1
+    back = back_markup(OpenGame(game_id=game_id, page=page))
 
     try:
-        game = await games.get_game(backend_client, organizer_id, callback_data.game_id)
+        game = await games.get_game(backend, organizer_id, game_id)
     except games.GameNotAvailableError:
+        await pending.close(message, dialog)
         await edit_screen(message, "Игра недоступна. Открой «Мои игры» ещё раз.", back_markup(parent))
         return
     except games.GameRequestRejectedError, games.GamesUnavailableError:
-        await edit_screen(message, READ_FAILED, message.reply_markup or back_markup(parent))
+        await edit_screen(message, READ_FAILED, message.reply_markup or back)
         return
     if game.state != GameState.REGISTRATION_OPEN:
-        await edit_screen(message, "Набор закрыт. Сейчас нельзя пригласить участника.", back_markup(parent))
+        await pending.close(message, dialog)
+        await edit_screen(message, "Набор закрыт. Сейчас нельзя пригласить участника.", back)
         return
 
-    if dialog in pending_recipients:
+    active = pending.requests.get(dialog)
+    if active and active.game_id == game.id and active.screen_message_id == message.message_id:
+        return
+    if not await edit_screen(
+        message,
+        f"Приглашения в игру «{game.name}»\nВыбирай до {MAX_RECIPIENTS} человек за раз. "
+        "Можно отправить список @username и @123456789 через пробелы, переносы строк или запятые. "
+        "Чтобы выйти, нажми «Назад» или отправь команду бота.",
+        back,
+    ):
         return
 
-    request = RecipientRequest(next(_request_ids) % _REQUEST_ID_LIMIT + 1, game.id, game.name)
-    pending_recipients[dialog] = request
+    request_id = next(_request_ids) % _REQUEST_ID_LIMIT + 1
     keyboard = ReplyKeyboardMarkup(
         keyboard=[
             [
                 KeyboardButton(
                     text="Выбрать получателя",
                     request_users=KeyboardButtonRequestUsers(
-                        request_id=request.request_id, user_is_bot=False, max_quantity=1
+                        request_id=request_id, user_is_bot=False, max_quantity=MAX_RECIPIENTS
                     ),
                 )
             ]
         ],
         resize_keyboard=True,
-        one_time_keyboard=True,
+        is_persistent=True,
+        one_time_keyboard=False,
     )
     try:
-        await message.answer(
-            f"Кого пригласить в игру «{game.name}»? Для отмены отправь /cancel.", reply_markup=keyboard
+        prompt = await message.answer(
+            "Кнопка «Выбрать получателя» останется доступной для следующего выбора.", reply_markup=keyboard
         )
     except TelegramAPIError, asyncio.CancelledError:
-        if pending_recipients.get(dialog) is request:
-            pending_recipients.pop(dialog)
+        pending.requests.pop(dialog, None)
         raise
+    pending.requests[dialog] = RecipientRequest(request_id, game.id, game.name, message.message_id, prompt.message_id)
 
 
 @router.message(F.users_shared)
@@ -185,65 +257,122 @@ async def receive_recipient(
     if user is None or selection is None:
         return
     dialog = (message.chat.id, user.id)
-    request = pending_recipients.get(dialog)
-    if request is None or request.request_id != selection.request_id:
+    async with pending_recipients.lock(dialog):
+        request = pending_recipients.requests.get(dialog)
+        if request is None or request.request_id != selection.request_id:
+            await message.answer(
+                "Этот запрос выбора уже закрыт. Открой карточку игры, чтобы пригласить участников.",
+                reply_markup=ReplyKeyboardRemove() if request is None else None,
+            )
+            return
+        if not request.claim(message.message_id):
+            return
+
+    recipient_ids = [recipient.user_id for recipient in selection.users]
+    if not 1 <= len(recipient_ids) <= MAX_RECIPIENTS or any(user_id <= 0 for user_id in recipient_ids):
+        await message.answer(f"Выбери от 1 до {MAX_RECIPIENTS} получателей.")
+        return
+    await _process_recipients(message, bot, backend_client, pending_recipients, dialog, request, recipient_ids)
+
+
+def _waiting_for_recipients(message: Message, pending_recipients: PendingRecipients) -> bool:
+    return message.from_user is not None and (message.chat.id, message.from_user.id) in pending_recipients.requests
+
+
+@router.message(F.text.lstrip().startswith("@"), _waiting_for_recipients)
+async def receive_recipient_list(
+    message: Message, bot: Bot, backend_client: BackendClient, pending_recipients: PendingRecipients
+) -> None:
+    if message.from_user is None or message.text is None:
+        return
+    dialog = (message.chat.id, message.from_user.id)
+    async with pending_recipients.lock(dialog):
+        request = pending_recipients.requests.get(dialog)
+        if request is None or not request.claim(message.message_id):
+            return
+
+    references = invitations.parse_recipient_list(message.text)
+    if references is None:
         await message.answer(
-            "Этот запрос выбора уже закрыт. Открой карточку игры, чтобы пригласить участника.",
-            reply_markup=ReplyKeyboardRemove() if request is None else None,
+            f"Отправь до {MAX_RECIPIENTS} получателей в формате @username или @123456789, "
+            "разделяя их пробелами, переносами строк или запятыми."
         )
         return
-    if len(selection.users) != 1 or selection.users[0].user_id <= 0:
-        await message.answer("Выбери одного получателя или отправь /cancel.")
-        return
-
-    # Забираем выбор до I/O, чтобы повторная доставка не отправила второй POST.
-    pending_recipients.pop(dialog)
-    text = await _create_and_deliver(bot, backend_client, user.id, message.chat.id, request, selection.users[0].user_id)
-    await message.answer(text, reply_markup=ReplyKeyboardRemove() if dialog not in pending_recipients else None)
+    await _process_recipients(message, bot, backend_client, pending_recipients, dialog, request, references)
 
 
-async def _create_and_deliver(
+async def _process_recipients(
+    message: Message,
     bot: Bot,
     backend: BackendClient,
-    telegram_user_id: int,
-    chat_id: int,
+    pending: PendingRecipients,
+    dialog: Dialog,
     request: RecipientRequest,
-    recipient_id: int,
-) -> str:
+    references: Sequence[int | str],
+) -> None:
     try:
-        organizer_id = await private_user_id_for(telegram_user_id, chat_id)
+        organizer_id = await private_user_id_for(dialog[1], dialog[0])
     except RegistrationError:
-        return "Не удалось открыть карточку игры. Попробуй ещё раз."
+        await message.answer("Не удалось открыть карточку игры. Попробуй ещё раз.")
+        return
     if organizer_id is None:
-        return "Чтобы пригласить участника, отправь /start."
+        await message.answer("Чтобы пригласить участников, отправь /start.")
+        return
 
-    try:
-        created = await invitations.create_invitation(backend, organizer_id, request.game_id, recipient_id)
-    except invitations.InvitationNotFoundError:
-        return "Игра недоступна. Открой «Мои игры» ещё раз."
-    except invitations.InvitationConflictError:
-        return "Сейчас нельзя пригласить участника. Проверь состояние набора в карточке игры."
-    except invitations.InvitationsUnavailableError:
-        return "Не удалось подтвердить создание приглашения."
+    async def verify_username(chat_id: int, username: str) -> bool:
+        try:
+            chat = await bot.get_chat(chat_id)
+        except TelegramAPIError:
+            return False
+        return (
+            chat.type == ChatType.PRIVATE
+            and chat.id == chat_id
+            and chat.username is not None
+            and chat.username.lower() == username
+        )
 
-    if created.recipient_chat_id is not None:
+    recipient_ids, unresolved = await invitations.resolve_recipients(references, verify_username)
+    if pending.requests.get(dialog) is not request:
+        return
+
+    async def deliver(invitation: CreatedInvitation) -> bool:
+        if invitation.recipient_chat_id is None:
+            return False
         try:
             await bot.send_message(
-                created.recipient_chat_id,
+                invitation.recipient_chat_id,
                 _invitation_text(request.game_name),
-                reply_markup=_answer_keyboard(created.invitation_id, InvitationsInbox()),
+                reply_markup=_answer_keyboard(invitation.invitation_id, InvitationsInbox()),
             )
         except TelegramAPIError:
-            pass
-        else:
-            return "Приглашение отправлено."
+            return False
+        return True
 
-    link = await create_start_link(bot, "register")
-    return (
-        "Приглашение создано, но отправить его в личку не удалось.\n"
-        f"Передай получателю ссылку: {link}\n"
-        "После запуска бот покажет приглашение в разделе «Приглашения»."
+    batch = await invitations.invite_recipients(backend, organizer_id, request.game_id, recipient_ids, deliver)
+    await message.answer(await _invitation_summary(bot, request.game_name, batch, unresolved))
+
+
+async def _invitation_summary(bot: Bot, game_name: str, batch: InvitationBatch, unresolved: int) -> str:
+    text = (
+        f"Приглашения в игру «{game_name}»\n"
+        f"Доставлено: {batch.delivered}.\n"
+        f"Сохранено без доставки: {batch.saved_without_delivery}.\n"
+        f"Не удалось создать или подтвердить: {batch.unconfirmed}."
     )
+    if batch.registration_closed:
+        text += "\nНабор закрыт. Новые приглашения сейчас создать нельзя."
+    if unresolved:
+        text += (
+            f"\nНе удалось подтвердить ник: {unresolved}. Выбери получателей системной кнопкой или укажи числовой @ID."
+        )
+    if batch.saved_without_delivery:
+        text += "\n\nПосле запуска бота получатели найдут приглашения в разделе «Приглашения»."
+        try:
+            link = await create_start_link(bot, "register")
+        except TelegramAPIError:
+            return text
+        text += f"\nПередай получателям ссылку: {link}"
+    return text
 
 
 def _inbox_page(cards: list[InvitationCardResponse], page: int) -> tuple[str, InlineKeyboardMarkup]:
@@ -284,12 +413,16 @@ async def _show_inbox(
 
 @router.callback_query(InvitationsInbox.filter())
 async def show_invitations(
-    callback: CallbackQuery, callback_data: InvitationsInbox, backend_client: BackendClient
+    callback: CallbackQuery,
+    callback_data: InvitationsInbox,
+    backend_client: BackendClient,
+    pending_recipients: PendingRecipients,
 ) -> None:
     actor = await _private_action(callback)
     if actor is not None:
         await callback.answer()
         message, user_id = actor
+        await cancel_recipient_selection(message, pending_recipients, (message.chat.id, callback.from_user.id))
         await _show_inbox(message, backend_client, user_id, page=callback_data.page)
 
 

@@ -15,6 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from secret_santa_telegram_bot.config import Settings
 from secret_santa_telegram_bot.handlers.draw_results import router as draw_results_router
 from secret_santa_telegram_bot.handlers.games import router as games_router
+from secret_santa_telegram_bot.handlers.invitations import PendingRecipients, close_picker_on_command
 from secret_santa_telegram_bot.handlers.invitations import router as invitations_router
 from secret_santa_telegram_bot.handlers.start import router as start_router
 from secret_santa_telegram_bot.repositories.backend import BackendClient
@@ -66,6 +67,7 @@ class _TelegramSession(AiohttpSession):
 async def run_polling(settings: Settings, database_url: URL, *, health_file: Path | None = None) -> None:
     api = TelegramAPIServer.from_base(settings.telegram_api_base_url) if settings.telegram_api_base_url else PRODUCTION
     dispatcher = Dispatcher()
+    dispatcher.message.outer_middleware(close_picker_on_command)
     dispatcher.include_routers(start_router, invitations_router, games_router, draw_results_router)
 
     if health_file is not None:
@@ -84,7 +86,7 @@ async def run_polling(settings: Settings, database_url: URL, *, health_file: Pat
             bot,
             backend_client=backend_client,
             pending_game_names={},
-            pending_recipients={},
+            pending_recipients=PendingRecipients(),
             close_bot_session=False,
             tasks_shutdown_timeout=5,
         )

@@ -53,6 +53,28 @@ async def test_finds_no_link_or_chat_for_unknown_user() -> None:
     assert private_chat_id is None
 
 
+async def test_username_lookup_tracks_updates_and_removal_without_changing_identity() -> None:
+    # arrange
+    await telegram_users.save(LINK)
+
+    # act
+    first = replace(LINK, telegram_username="old_username")
+    second = replace(LINK, telegram_username="new_username")
+    await telegram_users.save(first)
+    first_matches = await telegram_users.find_by_username("old_username")
+    await telegram_users.save(second)
+    second_matches = await telegram_users.find_by_username("new_username")
+    old_matches = await telegram_users.find_by_username("old_username")
+    await telegram_users.save(LINK)
+
+    # assert
+    assert first_matches == [first]
+    assert second_matches == [second]
+    assert not old_matches
+    assert not await telegram_users.find_by_username("new_username")
+    assert await telegram_users.get_by_telegram_user_id(LINK.telegram_user_id) == LINK
+
+
 async def test_fills_private_chat_when_it_is_confirmed() -> None:
     # arrange
     await telegram_users.save(replace(LINK, private_chat_id=None))

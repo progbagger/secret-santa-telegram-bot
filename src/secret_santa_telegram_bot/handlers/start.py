@@ -39,7 +39,7 @@ async def start(
         await clear_prompt_keyboard(message, request.prompt_message_id)
     await cancel_recipient_selection(message, pending_recipients, dialog)
     try:
-        await ensure_registered(backend_client, user.id, message.chat.id)
+        await ensure_registered(backend_client, user.id, message.chat.id, user.username)
     except RegistrationError as error:
         logger.warning("Не удалось открыть главное меню: %s", error)
         await message.answer("Сейчас не удалось открыть меню. Попробуйте отправить /start ещё раз.")
