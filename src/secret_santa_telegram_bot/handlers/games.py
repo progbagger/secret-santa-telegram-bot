@@ -18,6 +18,7 @@ from secret_santa_telegram_bot.handlers.invitations import (
     cancel_recipient_selection,
 )
 from secret_santa_telegram_bot.handlers.menu import (
+    MAIN_MENU_LABEL,
     WELCOME_TEXT,
     GamesMenu,
     MainMenu,
@@ -74,6 +75,10 @@ class CloseNamePrompt(CallbackData, prefix="close-name"):
     pass
 
 
+class ConfirmMenuGameName(CallbackData, prefix="confirm-menu-game-name"):
+    pass
+
+
 class AskToLeave(CallbackData, prefix="leave"):
     game_id: UUID
     owner_telegram_id: int
@@ -85,6 +90,7 @@ class NameRequest:
     prompt_message_id: int
     opened_at_update_id: int
     processing: bool = False
+    confirming_menu_name: bool = False
 
 
 type PendingGameNames = dict[tuple[int, int], NameRequest]
@@ -206,25 +212,94 @@ async def receive_game_name(
     ):
         return
 
-    # Claim the input before awaiting I/O so duplicate updates do not repeat it.
+    name = games.game_name_from_text(message.text)
+    if name is None:
+        feedback = f"Название должно быть текстом от 1 до {games.MAX_GAME_NAME_LENGTH} символов.\n\n"
+        await _replace_name_prompt(
+            message, pending_game_names, dialog, request, feedback + NAME_PROMPT, back_markup(CloseNamePrompt())
+        )
+    elif name == MAIN_MENU_LABEL:
+        if request.confirming_menu_name:
+            return
+        confirm = InlineKeyboardButton(text="Создать игру", callback_data=ConfirmMenuGameName().pack())
+        cancel = InlineKeyboardButton(text="В главное меню", callback_data=CloseNamePrompt().pack())
+        await _replace_name_prompt(
+            message,
+            pending_game_names,
+            dialog,
+            request,
+            f"Бот ждёт название игры. Создать игру с названием «{MAIN_MENU_LABEL}» или вернуться в меню?",
+            InlineKeyboardMarkup(inline_keyboard=[[confirm], [cancel]]),
+            confirming_menu_name=True,
+        )
+    else:
+        await _finish_game_name(message, backend_client, pending_game_names, dialog, request, name)
+
+
+async def _replace_name_prompt(
+    message: Message,
+    pending_game_names: PendingGameNames,
+    dialog: tuple[int, int],
+    request: NameRequest,
+    text: str,
+    keyboard: InlineKeyboardMarkup,
+    *,
+    confirming_menu_name: bool = False,
+) -> None:
     request.processing = True
     try:
-        name = games.game_name_from_text(message.text)
-        if name is None:
-            feedback = f"Название должно быть текстом от 1 до {games.MAX_GAME_NAME_LENGTH} символов.\n\n"
-            prompt = await message.answer(feedback + NAME_PROMPT, reply_markup=back_markup(CloseNamePrompt()))
-            if pending_game_names.get(dialog) is request:
-                old_prompt_id = request.prompt_message_id
-                request.prompt_message_id = prompt.message_id
-                request.processing = False
-                await clear_prompt_keyboard(message, old_prompt_id)
-            return
+        prompt = await message.answer(text, reply_markup=keyboard)
+    finally:
+        request.processing = False
 
-        text, keyboard = await _create_named_game(backend_client, author.id, message.chat.id, name)
+    if pending_game_names.get(dialog) is not request:
+        await clear_prompt_keyboard(message, prompt.message_id)
+        return
+    old_prompt_id = request.prompt_message_id
+    request.prompt_message_id = prompt.message_id
+    request.confirming_menu_name = confirming_menu_name
+    await clear_prompt_keyboard(message, old_prompt_id)
+
+
+@router.callback_query(ConfirmMenuGameName.filter())
+async def confirm_menu_game_name(
+    callback: CallbackQuery,
+    backend_client: BackendClient,
+    pending_game_names: PendingGameNames,
+    pending_recipients: PendingRecipients,
+) -> None:
+    organizer = await _organizer_for_action(callback, pending_recipients)
+    if organizer is None:
+        return
+    message, _ = organizer
+    dialog = (message.chat.id, callback.from_user.id)
+    request = pending_game_names.get(dialog)
+    if (
+        request is None
+        or request.prompt_message_id != message.message_id
+        or request.processing
+        or not request.confirming_menu_name
+    ):
+        return
+    await _finish_game_name(message, backend_client, pending_game_names, dialog, request, MAIN_MENU_LABEL)
+
+
+async def _finish_game_name(
+    message: Message,
+    backend: BackendClient,
+    pending_game_names: PendingGameNames,
+    dialog: tuple[int, int],
+    request: NameRequest,
+    name: str,
+) -> None:
+    # Claim the request before awaiting I/O, including when creation is confirmed by a callback.
+    request.processing = True
+    try:
+        text, keyboard = await _create_named_game(backend, dialog[1], dialog[0], name)
         if pending_game_names.get(dialog) is request:
             await message.answer(text, reply_markup=keyboard)
     finally:
-        if pending_game_names.get(dialog) is request and request.processing:
+        if pending_game_names.get(dialog) is request:
             pending_game_names.pop(dialog)
             await clear_prompt_keyboard(message, request.prompt_message_id)
 

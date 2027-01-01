@@ -10,7 +10,9 @@ from tests.functional.chat_support import (
     TELEGRAM_USER_ID,
     ChatServices,
     StoredInvitation,
+    assert_main_menu_keyboard,
     button_data,
+    open_menu,
     reply_markup,
 )
 
@@ -21,8 +23,7 @@ RECIPIENT_PATH = f"/api/v1/users/{BACKEND_USER_ID + 1}/invitations"
 
 
 async def _start(services: ChatServices, user_id: int = TELEGRAM_USER_ID) -> dict[str, Any]:
-    services.send_start(user_id=user_id, chat_id=user_id)
-    return await services.next_reply()
+    return await open_menu(services, user_id=user_id)
 
 
 async def _click(
@@ -145,7 +146,7 @@ async def test_undelivered_invitation_is_available_from_the_private_inbox(
     assert services.participants[game_id] == [BACKEND_USER_ID + 1]
 
 
-@pytest.mark.parametrize("reset", ["/start", "/cancel"])
+@pytest.mark.parametrize("reset", ["/start", "/cancel", "Главное меню"])
 async def test_only_the_current_selection_from_its_organizer_creates_an_invitation(
     services: ChatServices, reset: str
 ) -> None:
@@ -159,9 +160,7 @@ async def test_only_the_current_selection_from_its_organizer_creates_an_invitati
     # act
     services.send_text(reset)
     cleared = await services.next_reply()
-    await services.next_reply()
-    # Open a fresh card; after a new command the old invitation screen is no longer active.
-    menu = await _start(services)
+    menu = await services.next_reply()
     listing = await _click(services, menu, "Мои игры")
     fresh_card = await _click(services, listing, "Новый год")
     _, prompt = await _open_selector(services, fresh_card)
@@ -174,7 +173,8 @@ async def test_only_the_current_selection_from_its_organizer_creates_an_invitati
     outcome = await services.next_reply()
 
     # assert
-    assert reply_markup(cleared)["remove_keyboard"]
+    assert_main_menu_keyboard(cleared)
+    assert button_data(menu, "Создать игру")
     assert first["request_id"] != current["request_id"]
     assert "запрос выбора уже закрыт" in stale["text"]
     assert "запрос выбора уже закрыт" in wrong_user["text"]
@@ -206,6 +206,7 @@ async def test_batch_keeps_the_selector_and_reports_partial_delivery(services: C
     keyboard = reply_markup(prompt)
     assert keyboard["is_persistent"] in (True, "true")
     assert keyboard["one_time_keyboard"] in (False, "false")
+    assert keyboard["keyboard"][1] == [{"text": "Главное меню"}]
     assert _selector(prompt)["max_quantity"] == 10
     assert int(delivered["chat_id"]) == RECIPIENT_ID
     assert button_data(delivered, "Вступить")
@@ -236,7 +237,7 @@ async def test_back_returns_to_the_game_and_closes_the_selector(services: ChatSe
     stale = await services.next_reply()
 
     # assert
-    assert reply_markup(closed)["remove_keyboard"]
+    assert_main_menu_keyboard(closed)
     assert card["message_id"] == game_card["message_id"]
     assert card["text"] == game_card["text"]
     assert button_data(card, "Пригласить")
@@ -289,11 +290,9 @@ async def test_oversized_selection_does_not_close_the_selector(services: ChatSer
 async def test_typed_recipients_use_verified_usernames_and_numeric_ids(services: ChatServices) -> None:
     # arrange
     _, game_card = await _open_game(services)
-    services.send_start(user_id=RECIPIENT_ID, chat_id=RECIPIENT_ID, username="Winter_Friend")
-    await services.next_reply()
+    await open_menu(services, user_id=RECIPIENT_ID, username="Winter_Friend")
     renamed_id = RECIPIENT_ID - 1
-    services.send_start(user_id=renamed_id, chat_id=renamed_id, username="old_winter_friend")
-    await services.next_reply()
+    await open_menu(services, user_id=renamed_id, username="old_winter_friend")
     services.telegram_profiles[RECIPIENT_ID] = {"username": "Winter_Friend"}
     services.telegram_profiles[renamed_id] = {"username": "changed_username"}
     _, prompt = await _open_selector(services, game_card)
@@ -349,7 +348,7 @@ async def test_another_command_ends_inviting_without_cancel(services: ChatServic
     stale = await services.next_reply()
 
     # assert
-    assert reply_markup(cleared)["remove_keyboard"]
+    assert_main_menu_keyboard(cleared)
     assert "запрос выбора уже закрыт" in stale["text"]
     assert not services.invitation_requests
 
@@ -389,7 +388,7 @@ async def test_game_closed_after_opening_the_selector_cannot_get_a_new_invitatio
     # assert
     assert "Не удалось создать или подтвердить: 1." in rejected["text"]
     assert "Набор закрыт" in rejected["text"]
-    assert reply_markup(cleared)["remove_keyboard"]
+    assert_main_menu_keyboard(cleared)
     assert "Набор закрыт" in stale_button["text"]
     assert not services.invitations
     assert len(services.invitation_requests) == 1
@@ -488,5 +487,5 @@ async def test_invitation_back_clamps_the_page_if_the_inbox_shrinks(services: Ch
     assert remaining["text"] == "Приглашения"
     assert len(reply_markup(remaining)["inline_keyboard"]) == 6
     assert button_data(root, "Приглашения")
-    writes = [(method, mid) for method, chat_id, mid in services.telegram_writes if chat_id == RECIPIENT_ID]
-    assert writes == [("sendMessage", menu["message_id"])] + [("editMessageText", menu["message_id"])] * 7
+    edits = [(method, mid) for method, chat_id, mid in services.telegram_writes if chat_id == RECIPIENT_ID][2:]
+    assert edits == [("editMessageText", menu["message_id"])] * 7

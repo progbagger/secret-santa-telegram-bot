@@ -9,6 +9,7 @@ from tests.functional.chat_support import (
     BACKEND_USER_ID,
     TELEGRAM_USER_ID,
     ChatServices,
+    assert_main_menu_keyboard,
     button_data,
     click_and_read,
     open_menu,
@@ -64,10 +65,8 @@ async def test_organizer_creates_game_and_reads_fresh_card_when_reopening_it(
     assert button_data(prompt, "Назад")
     assert created["message_id"] != prompt["message_id"]
     assert first_card["message_id"] == updated_card["message_id"] == created["message_id"]
-    assert [mid for method, _, mid in services.telegram_writes if method == "sendMessage"] == [
-        prompt["message_id"],
-        created["message_id"],
-    ]
+    new_messages = [mid for method, _, mid in services.telegram_writes if method == "sendMessage"]
+    assert new_messages[1:] == [prompt["message_id"], created["message_id"]]
     assert created["text"] == "Игра «Новый год» создана. Набор открыт."
     assert first_card["text"] == "Игра «Новый год»\nНабор открыт\nУчастников: 0"
     assert updated_card["text"] == "Игра «Новый год»\nНабор закрыт\nУчастников: 2\nТы в числе участников."
@@ -100,6 +99,7 @@ async def test_list_indicates_no_games_when_only_another_organizer_has_games(ser
 async def test_games_pagination_returns_to_the_previous_page_after_card_actions(services: ChatServices) -> None:
     # arrange
     menu = await open_menu(services)
+    writes_before = len(services.telegram_writes)
     for number in range(1, 12):
         services.add_game(BACKEND_USER_ID, f"Игра {number}")
 
@@ -122,8 +122,8 @@ async def test_games_pagination_returns_to_the_previous_page_after_card_actions(
     assert reply_markup(first_page)["inline_keyboard"][-2][0]["text"] == ">"
     assert reply_markup(second_page)["inline_keyboard"][-2][0]["text"] == "<"
     assert len(reply_markup(first_page)["inline_keyboard"]) == 8
-    assert {mid for _, _, mid in services.telegram_writes} == {menu["message_id"]}
-    assert [method for method, _, _ in services.telegram_writes] == ["sendMessage"] + ["editMessageText"] * 7
+    writes = services.telegram_writes[writes_before:]
+    assert [(method, mid) for method, _, mid in writes] == [("editMessageText", menu["message_id"])] * 7
 
 
 @pytest.mark.parametrize("invalid", ["   ", "а" * 121], ids=["blank", "too-long"])
@@ -157,6 +157,8 @@ async def test_leaving_name_input_invalidates_the_old_prompt(services: ChatServi
         menu = await click_and_read(services, old_prompt, action)
     else:
         services.send_text(action)
+        if action == "/start":
+            assert_main_menu_keyboard(await services.next_reply())
         menu = await services.next_reply()
     services.send_text("Старое название", reply_to=old_prompt)
     refreshed = await click_and_read(services, menu, "Мои игры")
@@ -179,11 +181,70 @@ async def test_duplicate_delivery_of_name_creates_only_one_game(services: ChatSe
     # assert
     assert created["text"] == "Игра «Обмен подарками» создана. Набор открыт."
     assert button_data(listing, "Обмен подарками")
-    assert [mid for method, _, mid in services.telegram_writes if method == "sendMessage"] == [
-        prompt["message_id"],
-        created["message_id"],
-    ]
+    new_messages = [mid for method, _, mid in services.telegram_writes if method == "sendMessage"]
+    assert new_messages[1:] == [prompt["message_id"], created["message_id"]]
     assert services.game_requests == [("POST", GAMES_PATH, {"name": "Обмен подарками"}), ("GET", GAMES_PATH, None)]
+
+
+async def test_main_menu_button_opens_a_new_menu_from_a_game_card(services: ChatServices) -> None:
+    # arrange
+    _, card = await open_game_for_management(services)
+    writes_before = len(services.telegram_writes)
+    requests_before = services.game_requests[:]
+
+    # act
+    services.send_text("Главное меню")
+    menu = await services.next_reply()
+
+    # assert
+    assert button_data(menu, "Создать игру")
+    assert button_data(menu, "Мои игры")
+    assert menu["message_id"] != card["message_id"]
+    assert services.telegram_writes[writes_before:] == [("sendMessage", TELEGRAM_USER_ID, menu["message_id"])]
+    assert services.game_requests == requests_before
+
+
+async def test_game_named_main_menu_is_created_only_once_after_confirmation(services: ChatServices) -> None:
+    # arrange
+    prompt = await request_game_name(services)
+
+    # act
+    services.send_text("Главное меню", deliveries=2)
+    warning = await services.next_reply()
+    requests_before_confirmation = services.game_requests[:]
+    services.click(warning, "Создать игру")
+    services.click(warning, "Создать игру")
+    await services.next_callback_answer()
+    await services.next_callback_answer()
+    created = await services.next_reply()
+
+    # assert
+    assert not requests_before_confirmation
+    assert warning["message_id"] != prompt["message_id"]
+    assert "Создать игру с названием «Главное меню»" in warning["text"]
+    assert button_data(warning, "В главное меню")
+    assert created["text"] == "Игра «Главное меню» создана. Набор открыт."
+    assert services.game_requests == [("POST", GAMES_PATH, {"name": "Главное меню"})]
+
+
+async def test_returning_to_main_menu_cancels_the_name_and_invalidates_the_confirmation(services: ChatServices) -> None:
+    # arrange
+    await request_game_name(services)
+    services.send_text("Главное меню")
+    warning = await services.next_reply()
+
+    # act
+    menu = await click_and_read(services, warning, "В главное меню")
+    next_prompt = await click_and_read(services, menu, "Создать игру")
+    services.click(warning, "Создать игру")
+    await services.next_callback_answer()
+    services.send_text("Обмен подарками", reply_to=next_prompt)
+    created = await services.next_reply()
+
+    # assert
+    assert button_data(menu, "Мои игры")
+    assert created["text"] == "Игра «Обмен подарками» создана. Набор открыт."
+    assert services.game_requests == [("POST", GAMES_PATH, {"name": "Обмен подарками"})]
 
 
 async def test_old_back_button_and_another_chat_do_not_cancel_the_current_prompt(services: ChatServices) -> None:

@@ -10,6 +10,7 @@ from tests.functional.chat_support import (
     BACKEND_USER_ID,
     TELEGRAM_USER_ID,
     ChatServices,
+    assert_main_menu_keyboard,
     click_and_read,
     open_menu,
     reply_markup,
@@ -62,7 +63,7 @@ async def _invite_and_join(services: ChatServices, organizer_card: dict[str, Any
     assert "Доставлено: 1." in (await services.next_reply())["text"]
     services.click(screen, "Назад")
     await services.next_callback_answer()
-    assert reply_markup(await services.next_reply())["remove_keyboard"]
+    assert_main_menu_keyboard(await services.next_reply())
     await services.next_reply()
     return await click_and_read(services, delivered, "Вступить", user_id=INVITED)
 
