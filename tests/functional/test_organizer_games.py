@@ -358,23 +358,24 @@ async def test_concurrent_draw_clicks_leave_only_the_public_game_card(services: 
 
 
 @pytest.mark.parametrize("participant_count", [0, 1])
-async def test_draw_with_fewer_than_two_participants_keeps_registration_closed(
+async def test_draw_with_fewer_than_two_participants_shows_an_alert_without_editing_the_card(
     services: ChatServices, participant_count: int
 ) -> None:
     # arrange
     game_id, card = await open_game_for_management(services)
     services.participants[game_id] = [BACKEND_USER_ID] if participant_count else []
     closed = await click_and_read(services, card, "Закрыть набор")
+    writes_before = services.telegram_writes[:]
 
     # act
-    rejected = await click_and_read(services, closed, "Провести жеребьёвку")
+    services.click(closed, "Провести жеребьёвку")
+    alert = await services.next_callback_answer()
 
     # assert
-    assert rejected["text"].startswith("Для жеребьёвки нужны как минимум два участника.")
-    assert "Набор закрыт" in rejected["text"]
-    assert f"Участников: {participant_count}" in rejected["text"]
-    assert "Жеребьёвка проведена" not in rejected["text"]
-    assert management_buttons(rejected) == management_buttons(closed)
+    assert alert["text"] == "Для жеребьёвки нужны как минимум два участника."
+    assert alert["show_alert"] in (True, "true")
+    assert services.telegram_writes == writes_before
+    assert services.messages[(TELEGRAM_USER_ID, closed["message_id"])] == closed
     assert services.games[game_id]["state"] == "registration_closed"
     assert not services.game_draws
 
