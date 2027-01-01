@@ -28,6 +28,12 @@ def button_data(reply: dict[str, Any], label: str) -> str:
     )
 
 
+def assert_main_menu_keyboard(reply: dict[str, Any]) -> None:
+    markup = reply_markup(reply)
+    assert markup["is_persistent"] in (True, "true")
+    assert markup["keyboard"] == [[{"text": "Главное меню"}]]
+
+
 @dataclass(slots=True)
 class StoredInvitation:
     id: str
@@ -531,8 +537,11 @@ class ChatServices:
         return invitation.response()
 
 
-async def open_menu(services: ChatServices, *, user_id: int = TELEGRAM_USER_ID) -> dict[str, Any]:
-    services.send_start(user_id=user_id, chat_id=user_id)
+async def open_menu(
+    services: ChatServices, *, user_id: int = TELEGRAM_USER_ID, username: str = "first_username"
+) -> dict[str, Any]:
+    services.send_start(user_id=user_id, chat_id=user_id, username=username)
+    assert_main_menu_keyboard(await services.next_reply())
     return await services.next_reply()
 
 

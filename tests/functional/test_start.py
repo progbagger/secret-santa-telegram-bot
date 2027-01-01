@@ -5,7 +5,16 @@ import pytest
 from psycopg import AsyncConnection
 
 from tests.functional.bot_support import BOT_USERNAME, COMMAND, bot_environment
-from tests.functional.chat_support import BACKEND_USER_ID, LOGIN, TELEGRAM_USER_ID, ChatServices, button_data
+from tests.functional.chat_support import (
+    BACKEND_USER_ID,
+    LOGIN,
+    TELEGRAM_USER_ID,
+    ChatServices,
+    assert_main_menu_keyboard,
+    button_data,
+    open_menu,
+    reply_markup,
+)
 from tests.functional.http_support import run_process
 
 MENU = (
@@ -30,11 +39,9 @@ async def test_first_start_registers_the_user_and_repeated_start_reuses_the_save
     original_username = "original_username"
 
     # act
-    services.send_start(username=original_username)
-    first_reply = await services.next_reply()
+    first_reply = await open_menu(services, username=original_username)
     first_links = await saved_links(bot_postgres)
-    services.send_start(username="changed_username")
-    second_reply = await services.next_reply()
+    second_reply = await open_menu(services, username="changed_username")
 
     # assert
     assert first_reply["text"] == second_reply["text"] == MENU
@@ -57,8 +64,7 @@ async def test_start_confirms_the_private_chat_for_an_existing_link(
     )
 
     # act
-    services.send_start()
-    reply = await services.next_reply()
+    reply = await open_menu(services)
 
     # assert
     assert reply["text"] == MENU
@@ -97,10 +103,14 @@ async def test_concurrent_start_commands_save_one_link_and_open_the_same_menu(
 
     # act
     services.send_start(count=2)
-    replies = [await services.next_reply() for _ in range(2)]
+    replies = [await services.next_reply() for _ in range(4)]
 
     # assert
-    assert [reply["text"] for reply in replies] == [MENU, MENU]
+    menus = [reply["text"] for reply in replies if "inline_keyboard" in reply_markup(reply)]
+    assert menus == [MENU, MENU]
+    for reply in replies:
+        if "keyboard" in reply_markup(reply):
+            assert_main_menu_keyboard(reply)
     assert services.registrations == [{"login": LOGIN}, {"login": LOGIN}]
     assert services.users == {LOGIN: BACKEND_USER_ID}
     assert await saved_links(bot_postgres) == [EXPECTED_LINK]
@@ -120,8 +130,7 @@ async def test_repeated_start_recovers_after_the_backend_registered_but_the_writ
         links_after_failure = await saved_links(bot_postgres)
     finally:
         await bot_postgres.execute("ALTER TABLE telegram_users DROP CONSTRAINT reject_registration")
-    services.send_start()
-    second_reply = await services.next_reply()
+    second_reply = await open_menu(services)
 
     # assert
     assert first_reply["text"] == TRY_AGAIN

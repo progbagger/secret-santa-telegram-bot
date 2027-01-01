@@ -6,11 +6,12 @@ from uuid import UUID
 
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters.callback_data import CallbackData
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message, ReplyKeyboardMarkup
 
 logger = logging.getLogger(__name__)
 MENU_ROWS = 8
 BACK = "Назад"
+MAIN_MENU_LABEL = "Главное меню"
 WELCOME_TEXT = (
     "Привет! Я бот «Тайный Санта». Здесь можно создать игру, пригласить участников, "
     "управлять набором и провести жеребьёвку. Полученные приглашения можно принять или отклонить. "
@@ -58,6 +59,14 @@ def main_menu() -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="Приглашения", callback_data=InvitationsInbox().pack())],
             [InlineKeyboardButton(text="Моё участие", callback_data=ParticipationsMenu().pack())],
         ]
+    )
+
+
+def main_menu_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text=MAIN_MENU_LABEL)]],
+        resize_keyboard=True,
+        is_persistent=True,
     )
 
 

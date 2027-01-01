@@ -20,8 +20,6 @@ from aiogram.types import (
     KeyboardButton,
     KeyboardButtonRequestUsers,
     Message,
-    ReplyKeyboardMarkup,
-    ReplyKeyboardRemove,
     TelegramObject,
 )
 from aiogram.utils.deep_linking import create_start_link
@@ -37,6 +35,7 @@ from secret_santa_telegram_bot.handlers.menu import (
     back_markup,
     back_to,
     edit_screen,
+    main_menu_keyboard,
     page_menu,
     parent_callback,
 )
@@ -103,7 +102,7 @@ class PendingRecipients:
     async def close(self, message: Message, dialog: Dialog) -> bool:
         if self.requests.pop(dialog, None) is None:
             return False
-        await message.answer("Выбор получателей завершён.", reply_markup=ReplyKeyboardRemove())
+        await message.answer("Выбор получателей завершён.", reply_markup=main_menu_keyboard())
         return True
 
 
@@ -218,27 +217,19 @@ async def _show_recipient_picker(
         message,
         f"Приглашения в игру «{game.name}»\nВыбирай до {MAX_RECIPIENTS} человек за раз. "
         "Можно отправить список @username и @123456789 через пробелы, переносы строк или запятые. "
-        "Чтобы выйти, нажми «Назад» или отправь команду бота.",
+        "Чтобы выйти, нажми «Назад» или «Главное меню».",
         back,
     ):
         return
 
     request_id = next(_request_ids) % _REQUEST_ID_LIMIT + 1
-    keyboard = ReplyKeyboardMarkup(
-        keyboard=[
-            [
-                KeyboardButton(
-                    text="Выбрать получателя",
-                    request_users=KeyboardButtonRequestUsers(
-                        request_id=request_id, user_is_bot=False, max_quantity=MAX_RECIPIENTS
-                    ),
-                )
-            ]
-        ],
-        resize_keyboard=True,
-        is_persistent=True,
-        one_time_keyboard=False,
+    keyboard = main_menu_keyboard()
+    selector = KeyboardButton(
+        text="Выбрать получателя",
+        request_users=KeyboardButtonRequestUsers(request_id=request_id, user_is_bot=False, max_quantity=MAX_RECIPIENTS),
     )
+    keyboard.keyboard.insert(0, [selector])
+    keyboard.one_time_keyboard = False
     try:
         prompt = await message.answer(
             "Кнопка «Выбрать получателя» останется доступной для следующего выбора.", reply_markup=keyboard
@@ -262,7 +253,7 @@ async def receive_recipient(
         if request is None or request.request_id != selection.request_id:
             await message.answer(
                 "Этот запрос выбора уже закрыт. Открой карточку игры, чтобы пригласить участников.",
-                reply_markup=ReplyKeyboardRemove() if request is None else None,
+                reply_markup=main_menu_keyboard() if request is None else None,
             )
             return
         if not request.claim(message.message_id):
