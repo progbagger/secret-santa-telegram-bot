@@ -84,6 +84,12 @@ class CloseNamePrompt(CallbackData, prefix="close-name"):
     pass
 
 
+class AskToLeave(CallbackData, prefix="leave"):
+    game_id: UUID
+    owner_telegram_id: int
+    organizer_card: bool
+
+
 @dataclass(slots=True)
 class NameRequest:
     prompt_message_id: int
@@ -285,26 +291,28 @@ async def show_game_card(callback: CallbackQuery, callback_data: OpenGame, backe
     message, organizer_id = organizer
     game_id = callback_data.game_id
     parent = MainMenu() if callback_data.page == -1 else GamesMenu(action=MenuAction.LIST, page=callback_data.page)
-    async with _game_locks.setdefault((organizer_id, game_id), asyncio.Lock()):
-        await _show_game_card(message, backend_client, organizer_id, game_id, callback.from_user.id, parent)
+    async with game_lock(organizer_id, game_id):
+        await render_game_card(message, backend_client, organizer_id, game_id, callback.from_user.id, parent)
 
 
-async def _show_game_card(
+async def render_game_card(
     message: Message,
     backend: BackendClient,
     organizer_id: int,
     game_id: UUID,
     telegram_user_id: int,
     parent: GamesMenu | MainMenu,
+    feedback: str = "",
 ) -> None:
     try:
         card = await games.get_game_card(backend, organizer_id, game_id)
     except games.GameNotAvailableError:
-        await edit_screen(message, GAME_UNAVAILABLE, back_markup(parent))
+        text = f"{feedback}\n\n{GAME_UNAVAILABLE}" if feedback else GAME_UNAVAILABLE
+        await edit_screen(message, text, back_markup(parent))
     except games.GameRequestRejectedError, games.GamesUnavailableError:
-        await _send_card_retry(message, game_id, parent)
+        await _send_card_retry(message, game_id, parent, feedback)
     else:
-        await _send_game_card(message, card, telegram_user_id, parent)
+        await _send_game_card(message, card, telegram_user_id, parent, feedback)
 
 
 @router.callback_query(ChangeGame.filter())
@@ -318,7 +326,7 @@ async def change_game(callback: CallbackQuery, callback_data: ChangeGame, backen
     if parent is None:
         parent = GamesMenu(action=MenuAction.LIST)
 
-    async with _game_locks.setdefault((organizer_id, game_id), asyncio.Lock()):
+    async with game_lock(organizer_id, game_id):
         try:
             result = await games.apply_game_action(
                 backend_client, organizer_id, game_id, callback_data.action, callback_data.version
@@ -383,9 +391,16 @@ async def _send_game_card(
     )
     if card.organizer_participates:
         rows.append([draw_result_button(card.game.id, telegram_user_id)])
+        if card.game.state != GameState.DRAWN:
+            leave = AskToLeave(game_id=card.game.id, owner_telegram_id=telegram_user_id, organizer_card=True)
+            rows.append([InlineKeyboardButton(text="Выйти из состава", callback_data=leave.pack())])
     rows.append([back_to(parent)])
     keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
     await edit_screen(message, text, keyboard)
+
+
+def game_lock(user_id: int, game_id: UUID) -> asyncio.Lock:
+    return _game_locks.setdefault((user_id, game_id), asyncio.Lock())
 
 
 @router.callback_query(F.data.startswith(("game-menu:", "game:", "g-act:")))

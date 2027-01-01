@@ -343,6 +343,10 @@ async def answer_invitation(
     except invitations.InvitationConflictError:
         await callback.answer("Приглашение уже закрыто. Изменить ответ нельзя.", show_alert=True)
         return
+    except invitations.InvitationParticipationEndedError:
+        await callback.answer()
+        await edit_screen(message, "Это приглашение уже принято, но тебя больше нет в составе игры.", keyboard)
+        return
     except invitations.InvitationsUnavailableError:
         await callback.answer("Не удалось подтвердить ответ. Попробуй снова нажать ту же кнопку.", show_alert=True)
         return

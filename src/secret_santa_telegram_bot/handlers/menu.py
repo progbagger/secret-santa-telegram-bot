@@ -34,12 +34,17 @@ class InvitationsInbox(CallbackData, prefix="invitations"):
     page: int = 0
 
 
+class ParticipationsMenu(CallbackData, prefix="participations"):
+    page: int = 0
+
+
 def main_menu() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="Создать игру", callback_data=GamesMenu(action=MenuAction.CREATE).pack())],
             [InlineKeyboardButton(text="Мои игры", callback_data=GamesMenu(action=MenuAction.LIST).pack())],
             [InlineKeyboardButton(text="Приглашения", callback_data=InvitationsInbox().pack())],
+            [InlineKeyboardButton(text="Моё участие", callback_data=ParticipationsMenu().pack())],
         ]
     )
 

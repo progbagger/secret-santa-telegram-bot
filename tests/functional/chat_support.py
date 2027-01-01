@@ -65,6 +65,9 @@ class ChatServices:
         self.lose_game_change_response = False
         self.fail_game_refresh = False
         self.game_card_unavailable = False
+        self.participation_requests: list[tuple[str, str]] = []
+        self.lose_leave_response = False
+        self.reject_leave_request = False
         self.invitations: dict[str, StoredInvitation] = {}
         self.invitation_requests: list[tuple[str, str, dict[str, str] | None]] = []
         self.lose_invitation_create_response = False
@@ -184,6 +187,8 @@ class ChatServices:
 
         if request.path.startswith("/api/v1/users/") and "invitations" in request.path.split("/"):
             return await self.handle_invitations(request)
+        if request.path.startswith("/api/v1/users/") and "participations" in request.path.split("/"):
+            return self.handle_participations(request)
         if request.path.startswith("/api/v1/users/"):
             return await self.handle_games(request)
 
@@ -368,6 +373,40 @@ class ChatServices:
         payload = {"recipient_user_id": recipient_id, "recipient_login": login}
         payload.update(self.draw_result_overrides.get((game_id, user_id), {}))
         return web.json_response(payload, headers={"Cache-Control": "no-store"})
+
+    def handle_participations(self, request: web.Request) -> web.Response:
+        assert request.headers.get("Authorization") == "Bearer service-token"
+        assert not request.can_read_body
+        actor_id, scope, *tail = request.path.removeprefix("/api/v1/users/").split("/")
+        assert scope == "participations"
+        self.participation_requests.append((request.method, request.path))
+        user_id = int(actor_id)
+        if request.method == "GET":
+            assert not tail
+            if user_id not in self.users.values():
+                return web.json_response({"detail": "User not found"}, status=404)
+            cards = [
+                {"game_id": game_id, "game_name": game["name"], "state": game["state"]}
+                for game_id, game in self.games.items()
+                if user_id in self.participants.get(game_id, [])
+            ]
+            return web.json_response(cards)
+
+        assert request.method == "DELETE"
+        (game_id,) = tail
+        game = self.games.get(game_id)
+        members = self.participants.get(game_id, [])
+        if game is None or user_id not in members:
+            return web.json_response({"detail": "Game or participant not found"}, status=404)
+        if game["state"] == "drawn":
+            return web.json_response({"detail": "Game state does not allow this operation"}, status=409)
+        if self.reject_leave_request:
+            return web.json_response({"detail": "Service unavailable"}, status=503)
+        members.remove(user_id)
+        if self.lose_leave_response:
+            assert request.transport is not None
+            request.transport.close()
+        return web.Response(status=204)
 
     async def change_game(self, request: web.Request, game_id: str, action: list[str]) -> web.Response:
         self.game_change_started.set()
