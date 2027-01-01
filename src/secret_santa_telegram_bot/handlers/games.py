@@ -1,6 +1,5 @@
 import asyncio
 from dataclasses import dataclass
-from typing import Self
 from uuid import UUID
 from weakref import WeakValueDictionary
 
@@ -23,6 +22,7 @@ from secret_santa_telegram_bot.handlers.menu import (
     GamesMenu,
     MainMenu,
     MenuAction,
+    OpenGame,
     back_markup,
     back_to,
     clear_prompt_keyboard,
@@ -64,16 +64,6 @@ GAME_ACTION_FEEDBACK = {
 _game_locks: WeakValueDictionary[tuple[int, UUID], asyncio.Lock] = WeakValueDictionary()
 
 
-class OpenGame(CallbackData, prefix="game"):
-    game_id: UUID
-    page: int = 0
-
-    @classmethod
-    def unpack(cls, value: str) -> Self:
-        # Cards sent before pagination carried only the game UUID.
-        return super().unpack(f"{value}:0" if value.count(":") == 1 else value)
-
-
 class ChangeGame(CallbackData, prefix="g-act"):
     game_id: UUID
     action: GameAction
@@ -100,7 +90,9 @@ class NameRequest:
 type PendingGameNames = dict[tuple[int, int], NameRequest]
 
 
-async def _organizer_for_action(callback: CallbackQuery) -> tuple[Message, int] | None:
+async def _organizer_for_action(
+    callback: CallbackQuery, pending_recipients: PendingRecipients
+) -> tuple[Message, int] | None:
     message = callback.message
     if not isinstance(message, Message) or message.chat.type != ChatType.PRIVATE or callback.from_user.is_bot:
         await callback.answer("Открой личный чат с ботом и отправь /start.")
@@ -115,12 +107,13 @@ async def _organizer_for_action(callback: CallbackQuery) -> tuple[Message, int] 
     if organizer_id is None:
         await edit_screen(message, "Чтобы открыть меню, отправь /start.", back_markup(MainMenu()))
         return None
+    await cancel_recipient_selection(message, pending_recipients, (message.chat.id, callback.from_user.id))
     return message, organizer_id
 
 
 @router.callback_query(MainMenu.filter())
-async def show_main_menu(callback: CallbackQuery) -> None:
-    organizer = await _organizer_for_action(callback)
+async def show_main_menu(callback: CallbackQuery, pending_recipients: PendingRecipients) -> None:
+    organizer = await _organizer_for_action(callback, pending_recipients)
     if organizer is not None:
         message, _ = organizer
         await edit_screen(message, WELCOME_TEXT, main_menu())
@@ -128,9 +121,12 @@ async def show_main_menu(callback: CallbackQuery) -> None:
 
 @router.callback_query(GamesMenu.filter(F.action == MenuAction.CREATE))
 async def ask_for_game_name(
-    callback: CallbackQuery, pending_game_names: PendingGameNames, event_update: Update
+    callback: CallbackQuery,
+    pending_game_names: PendingGameNames,
+    pending_recipients: PendingRecipients,
+    event_update: Update,
 ) -> None:
-    organizer = await _organizer_for_action(callback)
+    organizer = await _organizer_for_action(callback, pending_recipients)
     if organizer is None:
         return
     message, _ = organizer
@@ -154,8 +150,10 @@ async def ask_for_game_name(
 
 
 @router.callback_query(CloseNamePrompt.filter())
-async def close_game_name_prompt(callback: CallbackQuery, pending_game_names: PendingGameNames) -> None:
-    organizer = await _organizer_for_action(callback)
+async def close_game_name_prompt(
+    callback: CallbackQuery, pending_game_names: PendingGameNames, pending_recipients: PendingRecipients
+) -> None:
+    organizer = await _organizer_for_action(callback, pending_recipients)
     if organizer is None:
         return
     message, _ = organizer
@@ -252,8 +250,13 @@ async def _create_named_game(
 
 
 @router.callback_query(GamesMenu.filter(F.action == MenuAction.LIST))
-async def show_games(callback: CallbackQuery, callback_data: GamesMenu, backend_client: BackendClient) -> None:
-    organizer = await _organizer_for_action(callback)
+async def show_games(
+    callback: CallbackQuery,
+    callback_data: GamesMenu,
+    backend_client: BackendClient,
+    pending_recipients: PendingRecipients,
+) -> None:
+    organizer = await _organizer_for_action(callback, pending_recipients)
     if organizer is None:
         return
     message, organizer_id = organizer
@@ -284,8 +287,13 @@ async def show_games(callback: CallbackQuery, callback_data: GamesMenu, backend_
 
 
 @router.callback_query(OpenGame.filter())
-async def show_game_card(callback: CallbackQuery, callback_data: OpenGame, backend_client: BackendClient) -> None:
-    organizer = await _organizer_for_action(callback)
+async def show_game_card(
+    callback: CallbackQuery,
+    callback_data: OpenGame,
+    backend_client: BackendClient,
+    pending_recipients: PendingRecipients,
+) -> None:
+    organizer = await _organizer_for_action(callback, pending_recipients)
     if organizer is None:
         return
     message, organizer_id = organizer
@@ -316,8 +324,13 @@ async def render_game_card(
 
 
 @router.callback_query(ChangeGame.filter())
-async def change_game(callback: CallbackQuery, callback_data: ChangeGame, backend_client: BackendClient) -> None:
-    organizer = await _organizer_for_action(callback)
+async def change_game(
+    callback: CallbackQuery,
+    callback_data: ChangeGame,
+    backend_client: BackendClient,
+    pending_recipients: PendingRecipients,
+) -> None:
+    organizer = await _organizer_for_action(callback, pending_recipients)
     if organizer is None:
         return
     message, organizer_id = organizer

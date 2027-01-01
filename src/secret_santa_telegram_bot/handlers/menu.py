@@ -1,6 +1,8 @@
 import logging
 from collections.abc import Callable, Sequence
 from enum import StrEnum
+from typing import Self
+from uuid import UUID
 
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters.callback_data import CallbackData
@@ -28,6 +30,16 @@ class MenuAction(StrEnum):
 class GamesMenu(CallbackData, prefix="game-menu"):
     action: MenuAction
     page: int = 0
+
+
+class OpenGame(CallbackData, prefix="game"):
+    game_id: UUID
+    page: int = 0
+
+    @classmethod
+    def unpack(cls, value: str) -> Self:
+        # Cards sent before pagination carried only the game UUID.
+        return super().unpack(f"{value}:0" if value.count(":") == 1 else value)
 
 
 class InvitationsInbox(CallbackData, prefix="invitations"):

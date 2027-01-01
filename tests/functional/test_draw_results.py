@@ -54,11 +54,16 @@ async def _open_card(services: ChatServices, menu: dict[str, Any]) -> dict[str, 
 
 
 async def _invite_and_join(services: ChatServices, organizer_card: dict[str, Any]) -> dict[str, Any]:
-    prompt = await click_and_read(services, organizer_card, "Пригласить")
+    screen = await click_and_read(services, organizer_card, "Пригласить")
+    prompt = await services.next_reply()
     selection = reply_markup(prompt)["keyboard"][0][0]["request_users"]
-    services.share_user(selection["request_id"], INVITED)
+    services.share_users(selection["request_id"], INVITED)
     delivered = await services.next_reply()
-    assert (await services.next_reply())["text"] == "Приглашение отправлено."
+    assert "Доставлено: 1." in (await services.next_reply())["text"]
+    services.click(screen, "Назад")
+    await services.next_callback_answer()
+    assert reply_markup(await services.next_reply())["remove_keyboard"]
+    await services.next_reply()
     return await click_and_read(services, delivered, "Вступить", user_id=INVITED)
 
 

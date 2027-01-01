@@ -19,6 +19,7 @@ class TelegramUserLink:
     telegram_user_id: int
     backend_user_id: int
     private_chat_id: int | None = None
+    telegram_username: str | None = None
 
 
 async def get_by_telegram_user_id(telegram_user_id: int) -> TelegramUserLink | None:
@@ -28,7 +29,18 @@ async def get_by_telegram_user_id(telegram_user_id: int) -> TelegramUserLink | N
 
     if row is None:
         return None
-    return TelegramUserLink(row.telegram_user_id, row.backend_user_id, row.private_chat_id)
+    return TelegramUserLink(row.telegram_user_id, row.backend_user_id, row.private_chat_id, row.telegram_username)
+
+
+async def find_by_username(username: str) -> list[TelegramUserLink]:
+    columns = telegram_users.c
+    query = select(telegram_users).where(columns.telegram_username == username, columns.private_chat_id.is_not(None))
+    async with get_connection() as connection:
+        rows = (await connection.execute(query)).all()
+    return [
+        TelegramUserLink(row.telegram_user_id, row.backend_user_id, row.private_chat_id, row.telegram_username)
+        for row in rows
+    ]
 
 
 async def find_private_chat_id(backend_user_id: int) -> int | None:
@@ -45,6 +57,7 @@ async def save(link: TelegramUserLink) -> None:
             telegram_user_id=link.telegram_user_id,
             backend_user_id=link.backend_user_id,
             private_chat_id=link.private_chat_id,
+            telegram_username=link.telegram_username,
         )
         .on_conflict_do_nothing()
         .returning(columns.telegram_user_id)
@@ -67,6 +80,6 @@ async def save(link: TelegramUserLink) -> None:
         if link.private_chat_id is not None:
             confirm_chat = confirm_chat.where(
                 or_(columns.private_chat_id.is_(None), columns.private_chat_id == link.private_chat_id)
-            )
+            ).values(telegram_username=link.telegram_username)
         if (await connection.execute(confirm_chat)).scalar_one_or_none() is None:
             raise TelegramUserLinkConflictError

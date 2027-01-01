@@ -71,6 +71,7 @@ class ChatServices:
         self.invitations: dict[str, StoredInvitation] = {}
         self.invitation_requests: list[tuple[str, str, dict[str, str] | None]] = []
         self.lose_invitation_create_response = False
+        self.reject_invitation_logins: set[str] = set()
         self.invitation_answer_gate: asyncio.Event | None = None
         self.invitation_answer_started = asyncio.Event()
         self.blocked_chats: set[int] = set()
@@ -106,11 +107,10 @@ class ChatServices:
             message["reply_to_message"] = self._bot_message(reply_to, user_id)
         self.updates.put_nowait([{"update_id": self._next_update_id(), "message": message} for _ in range(deliveries)])
 
-    def share_user(
+    def share_users(
         self,
         request_id: int,
-        recipient_id: int,
-        *,
+        *recipient_ids: int,
         user_id: int = TELEGRAM_USER_ID,
         chat_type: str = "private",
         deliveries: int = 1,
@@ -118,7 +118,10 @@ class ChatServices:
         chat_id = user_id if chat_type == "private" else -100
         message = self._user_message("", chat_id, chat_type, user_id, "user")
         message.pop("text")
-        message["users_shared"] = {"request_id": request_id, "users": [{"user_id": recipient_id}]}
+        message["users_shared"] = {
+            "request_id": request_id,
+            "users": [{"user_id": recipient_id} for recipient_id in recipient_ids],
+        }
         self.updates.put_nowait([{"update_id": self._next_update_id(), "message": message} for _ in range(deliveries)])
 
     def click(
@@ -499,6 +502,8 @@ class ChatServices:
                 return invitation.response()
         if game["state"] != "registration_open":
             return web.json_response({"detail": "Game state does not allow this operation"}, status=409)
+        if login in self.reject_invitation_logins:
+            return web.json_response({"detail": "Service unavailable"}, status=503)
 
         invitation_id = str(UUID(int=len(self.invitations) + 1))
         invitation = StoredInvitation(invitation_id, game_id, login)
