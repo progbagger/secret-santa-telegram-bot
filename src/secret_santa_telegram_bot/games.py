@@ -107,7 +107,7 @@ async def apply_game_action(
         try:
             await _change_game(backend, organizer_id, game_id, action)
         except NotEnoughParticipantsError:
-            status = GameActionStatus.NOT_ENOUGH_PARTICIPANTS
+            return GameActionResult(GameActionStatus.NOT_ENOUGH_PARTICIPANTS, None)
         except GameConflictError:
             status = GameActionStatus.CONFLICT
         except GamesUnavailableError:

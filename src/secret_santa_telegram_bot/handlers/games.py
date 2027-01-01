@@ -91,24 +91,29 @@ type PendingGameNames = dict[tuple[int, int], NameRequest]
 
 
 async def _organizer_for_action(
-    callback: CallbackQuery, pending_recipients: PendingRecipients
+    callback: CallbackQuery, pending_recipients: PendingRecipients, *, defer_answer: bool = False
 ) -> tuple[Message, int] | None:
     message = callback.message
     if not isinstance(message, Message) or message.chat.type != ChatType.PRIVATE or callback.from_user.is_bot:
         await callback.answer("Открой личный чат с ботом и отправь /start.")
         return None
 
-    await callback.answer()
+    if not defer_answer:
+        await callback.answer()
     try:
         organizer_id = await private_user_id_for(callback.from_user.id, message.chat.id)
     except RegistrationError:
-        await edit_screen(message, READ_FAILED, back_markup(MainMenu()))
-        return None
-    if organizer_id is None:
-        await edit_screen(message, "Чтобы открыть меню, отправь /start.", back_markup(MainMenu()))
-        return None
-    await cancel_recipient_selection(message, pending_recipients, (message.chat.id, callback.from_user.id))
-    return message, organizer_id
+        feedback = READ_FAILED
+    else:
+        if organizer_id is not None:
+            await cancel_recipient_selection(message, pending_recipients, (message.chat.id, callback.from_user.id))
+            return message, organizer_id
+        feedback = "Чтобы открыть меню, отправь /start."
+
+    if defer_answer:
+        await callback.answer()
+    await edit_screen(message, feedback, back_markup(MainMenu()))
+    return None
 
 
 @router.callback_query(MainMenu.filter())
@@ -330,7 +335,8 @@ async def change_game(
     backend_client: BackendClient,
     pending_recipients: PendingRecipients,
 ) -> None:
-    organizer = await _organizer_for_action(callback, pending_recipients)
+    is_draw = callback_data.action == GameAction.DRAW
+    organizer = await _organizer_for_action(callback, pending_recipients, defer_answer=is_draw)
     if organizer is None:
         return
     message, organizer_id = organizer
@@ -344,20 +350,27 @@ async def change_game(
             result = await games.apply_game_action(
                 backend_client, organizer_id, game_id, callback_data.action, callback_data.version
             )
-        except games.GameNotAvailableError:
-            await edit_screen(message, GAME_UNAVAILABLE, back_markup(parent))
-            return
-        except games.GameRequestRejectedError, games.GamesUnavailableError:
-            await _send_card_retry(message, game_id, parent)
+        except (games.GameNotAvailableError, games.GameRequestRejectedError, games.GamesUnavailableError) as error:
+            if is_draw:
+                await callback.answer()
+            if isinstance(error, games.GameNotAvailableError):
+                await edit_screen(message, GAME_UNAVAILABLE, back_markup(parent))
+            else:
+                await _send_card_retry(message, game_id, parent)
             return
 
         feedback = GAME_ACTION_FEEDBACK[result.status]
+        if is_draw:
+            if result.status == GameActionStatus.NOT_ENOUGH_PARTICIPANTS:
+                await callback.answer(feedback, show_alert=True)
+                return
+            await callback.answer()
         if result.card is None:
             await _send_card_retry(message, game_id, parent, feedback)
             return
         if (
             result.status == GameActionStatus.CONFLICT
-            and callback_data.action == GameAction.DRAW
+            and is_draw
             and result.card.game.state == GameState.REGISTRATION_OPEN
         ):
             feedback = "Чтобы провести жеребьёвку, сначала закрой набор."
