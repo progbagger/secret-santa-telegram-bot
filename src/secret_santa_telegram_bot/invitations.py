@@ -7,6 +7,7 @@ from uuid import UUID
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
+from secret_santa_telegram_bot import participations
 from secret_santa_telegram_bot.registration import telegram_login
 from secret_santa_telegram_bot.repositories.backend import BackendClient, BackendResponseError, BackendUnavailableError
 from secret_santa_telegram_bot.repositories.backend_sdk import (
@@ -38,6 +39,10 @@ class InvitationConflictError(RuntimeError):
 
 class RegistrationClosedError(InvitationConflictError):
     """The game is no longer accepting participants."""
+
+
+class InvitationParticipationEndedError(RuntimeError):
+    """The invitation was accepted earlier, but the recipient is no longer in the roster."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +83,13 @@ async def respond_to_invitation(
 
     if invitation.id != invitation_id or invitation.state != expected:
         raise InvitationsUnavailableError
+    if expected == InvitationState.ACCEPTED:
+        try:
+            cards = await participations.list_participations(backend, user_id)
+        except participations.ParticipationsUnavailableError:
+            raise InvitationsUnavailableError from None
+        if all(card.game_id != invitation.game_id for card in cards):
+            raise InvitationParticipationEndedError
     return invitation
 
 
